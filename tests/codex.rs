@@ -614,6 +614,8 @@ def install_package(market):
     return {'pluginId':pid,'version':version}
 
 if args[:3]==['plugin','marketplace','list']:
+    if os.environ.get('FAIL_GIT_MARKETPLACE_LIST') and config.exists():
+        sys.exit(1)
     rows=[{'name':'tools','marketplaceSource':{'sourceType':'git' if source==remote else 'local','source':source}}] if source else []
     print(json.dumps({'marketplaces':rows}))
 elif args[:3]==['plugin','marketplace','add']:
@@ -796,6 +798,37 @@ fn managed_codex_checks_plugin_content_independently_of_marketplace_receipts() {
     assert!(status["candidate"].is_null(), "{status:#}");
     assert_ne!(rule["codex_revision"], legacy);
     assert_eq!(rule["codex_revision"], status["installed"]["revision"]);
+
+    // A recorded target repaired from its legacy pin must migrate the rule
+    // and target together, otherwise check offers the canonical hash again.
+    fs::write(&records, serde_json::to_vec(&db).unwrap()).unwrap();
+    fs::write(
+        marketplace.join(".codex-marketplace-install.json"),
+        r#"{"ref_name":"main"}"#,
+    )
+    .unwrap();
+    fs::remove_file(work.join("installed-version")).unwrap();
+    let repaired = f.json(&["plugin", "sync", "example/tools", "--yes", "--json"]);
+    let rule = &repaired["data"]["rules"][0];
+    assert_ne!(rule["codex_revision"], legacy);
+    assert_eq!(
+        rule["codex_revision"],
+        rule["targets"][0]["status"]["installed"]["revision"]
+    );
+    assert!(f.json(&check)["data"]["rules"][0]["targets"][0]["status"]["candidate"].is_null());
+
+    let failed = f
+        .command()
+        .env("FAIL_GIT_MARKETPLACE_LIST", "1")
+        .args(["plugin", "sync", "example/tools", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert!(
+        common::parsed(&failed)["data"]["rules"][0]["targets"][0]["status"]["failure"].is_string()
+    );
+    let healthy = f.json(&["plugin", "sync", "example/tools", "--json"]);
+    assert!(healthy["data"]["rules"][0]["targets"][0]["status"]["failure"].is_null());
 
     let package = work.join("plugins/cache/tools/demo/1.0");
     fs::write(

@@ -313,7 +313,7 @@ pub(super) fn dispatch(
         return output(vec![], vec![], false, data);
     }
     let mut planned = baseline.clone();
-    let mut repairs = Vec::new();
+    let mut codex_plan = CodexSyncPlan::default();
     if job == Job::Sync {
         for rule in &mut planned {
             resolve_pending_repositories(rule)?;
@@ -327,17 +327,18 @@ pub(super) fn dispatch(
             root_id: db.root_id.clone(),
             lock: None,
         };
-        repairs = planned_codex_repairs(&reader, &planned)?;
+        codex_plan = planned_codex_sync(&reader, &planned)?;
     }
     let (lines, targets) = operation_preview(
         &planned,
         &db,
         job,
         Store::open_if_present(&root)?.as_ref(),
-        &repairs,
+        &codex_plan.repairs,
     )?;
+    let has_actions = !lines.is_empty();
     if job != Job::Check {
-        if lines.is_empty() {
+        if !has_actions && codex_plan.recovered.is_empty() {
             return output(baseline, vec![], false, data);
         }
         let title = match job {
@@ -346,7 +347,9 @@ pub(super) fn dispatch(
             Job::Remove => "Uninstall managed rules and their owned artifacts",
             Job::Check => unreachable!(),
         };
-        confirmation(title, &lines, yes, is_interactive(json))?;
+        if has_actions {
+            confirmation(title, &lines, yes, is_interactive(json))?;
+        }
     }
     let Some(session) = Session::start(root, false, true)? else {
         return Err(Error::new("ownership", "Roost storage disappeared"));
@@ -359,12 +362,13 @@ pub(super) fn dispatch(
             "Roost storage changed since the preview",
         ));
     }
-    let current = selected_rules(&now, source, job)?;
+    let mut current = selected_rules(&now, source, job)?;
     if job == Job::Check {
-        planned = current;
+        planned.clone_from(&current);
     } else {
         if serde_json::to_value(&current).ok() != serde_json::to_value(&baseline).ok()
-            || operation_preview(&planned, &now, job, Some(&store), &repairs)? != (lines, targets)
+            || operation_preview(&planned, &now, job, Some(&store), &codex_plan.repairs)?
+                != (lines, targets)
         {
             return Err(
                 Error::new("ownership", "Managed targets changed since the preview")
@@ -373,7 +377,22 @@ pub(super) fn dispatch(
         }
     }
     drop(store);
-    let result = run(&session, planned, job, duplicates, &repairs, data)?;
+    if !codex_plan.recovered.is_empty() {
+        for rule in &mut current {
+            reconcile_codex_failures(&session, rule, &codex_plan.recovered)?;
+        }
+    }
+    if job == Job::Sync && !has_actions {
+        return output(current, vec![], false, data);
+    }
+    let result = run(
+        &session,
+        planned,
+        job,
+        duplicates,
+        &codex_plan.repairs,
+        data,
+    )?;
     if job == Job::Check && source.is_none() {
         session.edit(|db| {
             db.last_background_check = Some(platform::unix_seconds());
@@ -636,8 +655,14 @@ fn codex_git_marketplace(rule: &Rule) -> Option<native::CatalogSource> {
     }
 }
 
-fn planned_codex_repairs(session: &Session, rules: &[Rule]) -> Result<Vec<(String, Target)>> {
-    let mut repairs = Vec::new();
+#[derive(Default)]
+struct CodexSyncPlan {
+    repairs: Vec<(String, Target)>,
+    recovered: Vec<(String, Target)>,
+}
+
+fn planned_codex_sync(session: &Session, rules: &[Rule]) -> Result<CodexSyncPlan> {
+    let mut plan = CodexSyncPlan::default();
     for rule in rules {
         let Some(source) = codex_git_marketplace(rule) else {
             continue;
@@ -650,16 +675,59 @@ fn planned_codex_repairs(session: &Session, rules: &[Rule]) -> Result<Vec<(Strin
                     native::codex_install_missing(&home, &profile.generation, &source, id)
                 });
                 match probe {
+                    Ok(false) if entry.status.failure.is_some() => {
+                        plan.recovered.push((rule.id.clone(), entry.target.clone()));
+                    }
                     Ok(false) => {}
                     Err(error) if error.code == "cancelled" => return Err(error),
                     // Let execution report a provider failure on this target without
                     // preventing other targets from syncing.
-                    _ => repairs.push((rule.id.clone(), entry.target.clone())),
+                    _ => plan.repairs.push((rule.id.clone(), entry.target.clone())),
                 }
             }
         }
     }
-    Ok(repairs)
+    Ok(plan)
+}
+
+fn reconcile_codex_failures(
+    session: &Session,
+    rule: &mut Rule,
+    recovered: &[(String, Target)],
+) -> Result<()> {
+    let Some(source) = codex_git_marketplace(rule) else {
+        return Ok(());
+    };
+    let mut changed = false;
+    for entry in &mut rule.targets {
+        if !recovered
+            .iter()
+            .any(|(id, target)| id == &rule.id && target == &entry.target)
+        {
+            continue;
+        }
+        let (Target::Codex { profile }, Some(Artifact::Native { id, .. })) =
+            (&entry.target, &entry.status.installed)
+        else {
+            continue;
+        };
+        if native::codex_install_missing(
+            &codex_home(session, profile)?,
+            &profile.generation,
+            &source,
+            id,
+        )? {
+            return Err(Error::new(
+                "conflict",
+                "Codex target changed since sync preview; retry sync",
+            ));
+        }
+        changed |= entry.status.failure.take().is_some();
+    }
+    if changed {
+        session.save(rule)?;
+    }
+    Ok(())
 }
 
 fn sync_target(entry: &TargetEntry, git_marketplace: bool, approved: Option<&[Target]>) -> bool {
@@ -723,7 +791,6 @@ pub(super) fn sync_rule(
                 )
             })
         };
-        let already_recorded = entry.status.installed.is_some();
         let result = match &entry.target {
             Target::Claude => approved_id(Agent::Claude).and_then(|id| {
                 native::claude_install(
@@ -815,9 +882,14 @@ pub(super) fn sync_rule(
         let codex_target = matches!(rule.targets[index].target, Target::Codex { .. });
         let status = &mut rule.targets[index].status;
         match result {
-            Ok(None) => continue,
+            Ok(None) if status.failure.take().is_none() => continue,
+            Ok(None) => {}
             Ok(Some(artifact)) => {
-                if codex_target && !already_recorded {
+                if codex_target
+                    && (status.installed.is_none()
+                        || rule.codex_revision.as_deref()
+                            == status.installed.as_ref().map(Artifact::revision))
+                {
                     rule.codex_revision = Some(artifact.revision().to_owned());
                 }
                 status.installed = Some(artifact);

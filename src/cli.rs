@@ -394,7 +394,7 @@ pub(crate) enum Agent {
 #[derive(Args, Debug)]
 #[command(group(ArgGroup::new("store_scope").args(["sets", "no_set"]).conflicts_with_all([
     "here", "repo", "all_repos", "profile", "all_profiles", "agent", "skills", "skill",
-    "dry_run", "yes", "json",
+    "dry_run", "yes", "json", "allow_duplicate_skills",
 ])))]
 pub struct InstallArgs {
     pub source: String,
