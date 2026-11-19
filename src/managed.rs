@@ -725,7 +725,8 @@ fn install(args: InstallArgs, data: &mut Value) -> Result<Outcome> {
     work::keep_native_preview(&mut rule, &resolved);
     session.save(&rule)?;
     let duplicates = DuplicateSkills::policy(args.allow_duplicate_skills, args.yes, args.json);
-    let result = work::sync_rule(&session, &mut rule, duplicates)? || !rule.unresolved.is_empty();
+    let result =
+        work::sync_rule(&session, &mut rule, duplicates, None)? || !rule.unresolved.is_empty();
     output(vec![rule], warnings, result, data)
 }
 

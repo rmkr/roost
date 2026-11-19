@@ -313,6 +313,7 @@ pub(super) fn dispatch(
         return output(vec![], vec![], false, data);
     }
     let mut planned = baseline.clone();
+    let mut repairs = Vec::new();
     if job == Job::Sync {
         for rule in &mut planned {
             resolve_pending_repositories(rule)?;
@@ -321,9 +322,20 @@ pub(super) fn dispatch(
             drop(store);
             resolve_native_ids(rule)?;
         }
+        let reader = Session {
+            root: root.clone(),
+            root_id: db.root_id.clone(),
+            lock: None,
+        };
+        repairs = planned_codex_repairs(&reader, &planned)?;
     }
-    let (lines, targets) =
-        operation_preview(&planned, &db, job, Store::open_if_present(&root)?.as_ref())?;
+    let (lines, targets) = operation_preview(
+        &planned,
+        &db,
+        job,
+        Store::open_if_present(&root)?.as_ref(),
+        &repairs,
+    )?;
     if job != Job::Check {
         if lines.is_empty() {
             return output(baseline, vec![], false, data);
@@ -352,7 +364,7 @@ pub(super) fn dispatch(
         planned = current;
     } else {
         if serde_json::to_value(&current).ok() != serde_json::to_value(&baseline).ok()
-            || operation_preview(&planned, &now, job, Some(&store))? != (lines, targets)
+            || operation_preview(&planned, &now, job, Some(&store), &repairs)? != (lines, targets)
         {
             return Err(
                 Error::new("ownership", "Managed targets changed since the preview")
@@ -361,7 +373,7 @@ pub(super) fn dispatch(
         }
     }
     drop(store);
-    let result = run(&session, planned, job, duplicates, data)?;
+    let result = run(&session, planned, job, duplicates, &repairs, data)?;
     if job == Job::Check && source.is_none() {
         session.edit(|db| {
             db.last_background_check = Some(platform::unix_seconds());
@@ -399,6 +411,7 @@ fn operation_preview(
     db: &Database,
     job: Job,
     store: Option<&Store>,
+    repairs: &[(String, Target)],
 ) -> Result<(Vec<String>, Vec<Target>)> {
     if job == Job::Check || rules.is_empty() {
         return Ok((vec![], vec![]));
@@ -414,9 +427,12 @@ fn operation_preview(
             }
             add_targets(rule, db, Some(store), false, &mut vec![])?;
             keep_native_preview(rule, &preview);
-            let git_marketplace = codex_git_marketplace(rule).is_some();
-            rule.targets
-                .retain(|entry| sync_target(entry, git_marketplace));
+            rule.targets.retain(|entry| {
+                entry.status.installed.is_none()
+                    || repairs
+                        .iter()
+                        .any(|(id, target)| id == &rule.id && target == &entry.target)
+            });
         }
         rules.retain(|rule| !rule.targets.is_empty() || !rule.unresolved.is_empty());
     }
@@ -492,6 +508,7 @@ fn run(
     mut rules: Vec<Rule>,
     job: Job,
     duplicates: super::DuplicateSkills,
+    repairs: &[(String, Target)],
     data: &mut Value,
 ) -> Result<Outcome> {
     let mut warnings = vec![];
@@ -533,7 +550,13 @@ fn run(
         let result = match job {
             Job::Sync => {
                 session.save(rule)?;
-                sync_rule(session, rule, duplicates)? || !rule.unresolved.is_empty()
+                let approved = repairs
+                    .iter()
+                    .filter(|(id, _)| id == &rule.id)
+                    .map(|(_, target)| target.clone())
+                    .collect::<Vec<_>>();
+                sync_rule(session, rule, duplicates, Some(&approved))?
+                    || !rule.unresolved.is_empty()
             }
             Job::Update => update_rule(session, rule)?,
             Job::Check => check_rule(session, rule, 0)?,
@@ -613,21 +636,50 @@ fn codex_git_marketplace(rule: &Rule) -> Option<native::CatalogSource> {
     }
 }
 
-fn sync_target(entry: &TargetEntry, git_marketplace: bool) -> bool {
+fn planned_codex_repairs(session: &Session, rules: &[Rule]) -> Result<Vec<(String, Target)>> {
+    let mut repairs = Vec::new();
+    for rule in rules {
+        let Some(source) = codex_git_marketplace(rule) else {
+            continue;
+        };
+        for entry in &rule.targets {
+            if let (Target::Codex { profile }, Some(Artifact::Native { id, .. })) =
+                (&entry.target, &entry.status.installed)
+            {
+                let probe = codex_home(session, profile).and_then(|home| {
+                    native::codex_install_missing(&home, &profile.generation, &source, id)
+                });
+                match probe {
+                    Ok(false) => {}
+                    Err(error) if error.code == "cancelled" => return Err(error),
+                    // Let execution report a provider failure on this target without
+                    // preventing other targets from syncing.
+                    _ => repairs.push((rule.id.clone(), entry.target.clone())),
+                }
+            }
+        }
+    }
+    Ok(repairs)
+}
+
+fn sync_target(entry: &TargetEntry, git_marketplace: bool, approved: Option<&[Target]>) -> bool {
     entry.status.installed.is_none()
-        || (git_marketplace && matches!(entry.target, Target::Codex { .. }))
+        || (git_marketplace
+            && matches!(entry.target, Target::Codex { .. })
+            && approved.is_none_or(|targets| targets.contains(&entry.target)))
 }
 
 pub(super) fn sync_rule(
     session: &Session,
     rule: &mut Rule,
     duplicates: super::DuplicateSkills,
+    approved_repairs: Option<&[Target]>,
 ) -> Result<bool> {
     let git_marketplace = codex_git_marketplace(rule);
     if !rule
         .targets
         .iter()
-        .any(|entry| sync_target(entry, git_marketplace.is_some()))
+        .any(|entry| sync_target(entry, git_marketplace.is_some(), approved_repairs))
     {
         return Ok(false);
     }
@@ -653,7 +705,7 @@ pub(super) fn sync_rule(
     let mut failed = false;
     for index in 0..rule.targets.len() {
         let entry = &rule.targets[index];
-        if !sync_target(entry, git_marketplace.is_some()) {
+        if !sync_target(entry, git_marketplace.is_some(), approved_repairs) {
             continue;
         }
         if platform::cancelled() {
@@ -693,7 +745,7 @@ pub(super) fn sync_rule(
                 }) = &entry.status.installed
                 {
                     let source = git_marketplace.as_ref().expect("recorded Codex Git target");
-                    if !native::codex_marketplace_missing(&home, &profile.generation, source)? {
+                    if !native::codex_install_missing(&home, &profile.generation, source, id)? {
                         return Ok(None);
                     }
                     expected = Some(revision);

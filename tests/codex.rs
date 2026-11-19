@@ -979,4 +979,17 @@ fn recover_unregistered_codex_checkout(with_receipt: bool, fail_once: &str) {
         assert!(personal.join("tools-source").exists());
         assert!(personal.join("fail-install").exists());
     }
+    f.ok(&["plugin", "sync", "example/tools", "--json"]);
+
+    // The original checkout may be the only copy that still contains the pin.
+    // A repair interrupted after registration must retry the missing plugin.
+    fs::remove_file(personal.join("installed-version")).unwrap();
+    fs::write(personal.join("fail-install"), "").unwrap();
+    assert!(!f.run(&sync).status.success());
+    assert!(!personal.join("fail-install").exists());
+    f.ok(&sync);
+    assert_eq!(
+        fs::read_to_string(personal.join("installed-version")).unwrap(),
+        "1.0"
+    );
 }

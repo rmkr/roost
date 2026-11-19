@@ -1288,9 +1288,7 @@ pub(crate) fn codex_install(
     } else {
         None
     };
-    let orphan = if configured.is_none()
-        && let Some(parent) = &checkout_parent
-    {
+    let checkout = if let Some(parent) = &checkout_parent {
         CodexMarketplaceCheckout::find(parent, name, &source)?
     } else {
         None
@@ -1303,7 +1301,7 @@ pub(crate) fn codex_install(
                 {
                     return stage_cached_codex_package(
                         parent,
-                        orphan.as_ref(),
+                        checkout.as_ref(),
                         &source,
                         expected_id,
                         expected,
@@ -1318,7 +1316,7 @@ pub(crate) fn codex_install(
         if selected.is_none() {
             require_id(expected_id, &codex_preview_catalog(&source)?)?;
         }
-        let added = match (&checkout_parent, orphan) {
+        let added = match (&checkout_parent, checkout) {
             (Some(parent), Some(checkout)) => checkout.register(parent, &codex, name, &source)?,
             _ => codex_added_market(&codex, &source)?,
         };
@@ -1327,16 +1325,27 @@ pub(crate) fn codex_install(
             require_catalog_id(&codex, expected_id)?;
         }
     }
+    let mut restored = false;
     if let Some(identity) = selected
         .as_ref()
         .and_then(|package| package.checkout.as_ref())
         && let Some(parent) = &checkout_parent
-        && !codex.catalog_ids(name)?.iter().any(|id| id == expected_id)
     {
-        codex.verify_home()?;
-        restore_marketplace_checkout(parent, name, identity)?;
+        let active = CodexMarketplaceCheckout::find(parent, name, &source)?;
+        if !codex.catalog_ids(name)?.iter().any(|id| id == expected_id) {
+            let active = active.ok_or_else(checkout_changed)?.directory.identity()?;
+            codex.verify_home()?;
+            require_id(
+                name,
+                &match_market(&codex.marketplaces()?, &source)?
+                    .ok_or_else(checkout_changed)?
+                    .name,
+            )?;
+            restore_marketplace_checkout(parent, name, &source, &active, identity)?;
+            restored = true;
+        }
     }
-    if configured.is_none() {
+    if configured.is_none() || restored {
         // Restoring a registration can make an existing plugin visible again.
         if let Some(revision) = codex.existing_install(expected_id, selected_revision)? {
             return Ok(adopt_install(revision));
@@ -1362,17 +1371,30 @@ fn marketplace_backups(parent: &Directory, name: &str) -> Result<Vec<String>> {
     })
 }
 
+fn checkout_changed() -> Error {
+    Error::new(
+        "ownership",
+        "The selected Codex marketplace checkout changed",
+    )
+}
+
 fn restore_marketplace_checkout(
     parent: &Directory,
     name: &str,
+    source: &CatalogSource,
+    expected_active: &platform::FileIdentity,
     selected: &platform::FileIdentity,
 ) -> Result<()> {
-    let changed = || {
-        Error::new(
-            "ownership",
-            "The selected Codex marketplace checkout changed",
-        )
-    };
+    let current = CodexMarketplaceCheckout::find(parent, name, source)?
+        .ok_or_else(checkout_changed)?
+        .directory
+        .identity()?;
+    if &current != expected_active {
+        return Err(checkout_changed());
+    }
+    if &current == selected {
+        return Ok(());
+    }
     let mut prior = None;
     for backup in marketplace_backups(parent, name)? {
         if parent
@@ -1383,18 +1405,13 @@ fn restore_marketplace_checkout(
             break;
         }
     }
-    let prior = prior.ok_or_else(changed)?;
-    let current = parent
-        .entry(name)?
-        .filter(|entry| entry.is_dir)
-        .ok_or_else(changed)?
-        .identity;
+    let prior = prior.ok_or_else(checkout_changed)?;
     parent.exchange_entries(name, &current, &prior, selected)
 }
 
 fn stage_cached_codex_package(
     parent: &Directory,
-    orphan: Option<&CodexMarketplaceCheckout>,
+    checkout: Option<&CodexMarketplaceCheckout>,
     source: &CatalogSource,
     id: &str,
     expected: &str,
@@ -1404,7 +1421,7 @@ fn stage_cached_codex_package(
         Err(error) if matches!(error.code, "conflict" | "not_found" | "native_plugin") => Ok(None),
         Err(error) => Err(error),
     };
-    if let Some(checkout) = orphan
+    if let Some(checkout) = checkout
         && let Some(package) = try_stage(checkout)?
     {
         return Ok(Some(package));
@@ -1425,13 +1442,19 @@ pub(crate) fn codex_provenance(home: &Path, generation: &str, id: &str) -> Resul
     marketplace_provenance(&codex.marketplaces()?, id)
 }
 
-pub(crate) fn codex_marketplace_missing(
+pub(crate) fn codex_install_missing(
     home: &Path,
     generation: &str,
     source: &CatalogSource,
+    id: &str,
 ) -> Result<bool> {
     let codex = Codex::open(home, generation)?;
-    Ok(match_market(&codex.marketplaces()?, source)?.is_none())
+    let marketplaces = codex.marketplaces()?;
+    let Some(marketplace) = match_market(&marketplaces, source)? else {
+        return Ok(true);
+    };
+    require_id(split_id(id)?.1, &marketplace.name)?;
+    Ok(codex.installed_row(id)?.is_none())
 }
 
 pub(crate) fn codex_current(
@@ -1601,6 +1624,35 @@ pub(crate) fn codex_remove(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restoring_a_marketplace_preserves_a_foreign_checkout() {
+        let temporary = scratch().unwrap();
+        let parent = Directory::open(&temporary.0, false).unwrap();
+        let foreign = parent.create_dir("catalog").unwrap();
+        foreign
+            .write_new(
+                CODEX_MARKET_RECEIPT,
+                br#"{"source_type":"git","source":"other/catalog"}"#,
+                0o600,
+            )
+            .unwrap();
+        let backup = parent
+            .create_dir(&format!(".roost-backup-catalog.{}", "a".repeat(32)))
+            .unwrap();
+        let source = CatalogSource::remote("owner/catalog").unwrap();
+        let error = restore_marketplace_checkout(
+            &parent,
+            "catalog",
+            &source,
+            &foreign.identity().unwrap(),
+            &backup.identity().unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "ownership");
+        foreign.verify_namespace().unwrap();
+        backup.verify_namespace().unwrap();
+    }
 
     #[test]
     fn qualified_previews_need_no_provider_setup() {
