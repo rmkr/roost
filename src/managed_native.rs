@@ -603,7 +603,9 @@ impl CodexMarketplaceCheckout {
     fn stage(&self, id: &str, expected: &str) -> Result<SelectedCodexPackage> {
         self.directory.verify_namespace()?;
         let source = CatalogSource::Local(self.directory.path.clone());
-        SelectedCodexPackage::stage(&source, id, expected)
+        let mut package = SelectedCodexPackage::stage(&source, id, expected)?;
+        package.checkout = Some(self.directory.identity()?);
+        Ok(package)
     }
 }
 
@@ -745,7 +747,19 @@ impl Codex {
     }
 
     fn catalog_ids(&self, name: &str) -> Result<Vec<String>> {
-        let listing = self.command(
+        let listing = self.catalog_listing(name)?;
+        Ok(codex_rows(&listing, "installed")?
+            .iter()
+            .chain(codex_rows(&listing, "available")?)
+            .filter_map(|row| {
+                let id = row["pluginId"].as_str()?;
+                (split_id(id).ok()?.1 == name).then(|| id.to_owned())
+            })
+            .collect())
+    }
+
+    fn catalog_listing(&self, name: &str) -> Result<Value> {
+        self.command(
             "plugin list",
             &[
                 "plugin",
@@ -756,15 +770,28 @@ impl Codex {
                 "--json",
             ],
             true,
-        )?;
-        Ok(codex_rows(&listing, "installed")?
+        )
+    }
+
+    fn catalog_package(&self, id: &str) -> Result<PathBuf> {
+        let (_, market) = split_id(id)?;
+        let listing = self.catalog_listing(market)?;
+        let mut matching = codex_rows(&listing, "available")?
             .iter()
-            .chain(codex_rows(&listing, "available")?)
-            .filter_map(|row| {
-                let id = row["pluginId"].as_str()?;
-                (split_id(id).ok()?.1 == name).then(|| id.to_owned())
-            })
-            .collect())
+            .filter(|row| row["pluginId"] == id);
+        if let Some(row) = matching.next()
+            && matching.next().is_none()
+            && row["source"]["source"] == "local"
+            && let Some(path) = row["source"]["path"].as_str().map(PathBuf::from)
+            && path.is_absolute()
+            && path.is_dir()
+        {
+            return Ok(path);
+        }
+        Err(Error::new(
+            "duplicate_skills",
+            "Codex did not report a local package to check for duplicate skills. Retry with --allow-duplicate-skills to install without this check.",
+        ))
     }
 
     fn installed_row(&self, id: &str) -> Result<Option<Value>> {
@@ -840,7 +867,6 @@ impl Codex {
 
     fn confirm_skill_overlap(
         &self,
-        catalog: Option<&CatalogSource>,
         selected: Option<&SelectedCodexPackage>,
         id: &str,
         confirm: Option<impl FnOnce(&[PathBuf]) -> Result<()>>,
@@ -855,23 +881,12 @@ impl Codex {
         if standalone.is_empty() {
             return Ok(());
         }
-        let disposable;
         let package = if let Some(selected) = selected {
             Path::new(selected.source.arg()).join("package")
-        } else if let Some(catalog) = catalog {
-            disposable = scratch()?;
-            let candidate = Self::scratch(&disposable)?;
-            let (_, market) = split_id(id)?;
-            require_id(market, &codex_added_market(&candidate, catalog)?)?;
-            let installed = candidate.install(id, false)?;
-            let (plugin, market) = split_id(id)?;
-            let version =
-                reported_version(&installed.revision).expect("verified revision has version");
-            candidate.cache(plugin, market, version)?.path
         } else {
-            return Ok(());
+            self.catalog_package(id)?
         };
-        let packaged = skill_paths(&package.join("skills"));
+        let packaged = packaged_skill_paths(&package);
         let mut overlaps = standalone
             .into_iter()
             .filter_map(|(name, path)| {
@@ -938,15 +953,102 @@ impl Codex {
 }
 
 fn skill_paths(root: &Path) -> Vec<(String, PathBuf)> {
-    fs::read_dir(root)
+    let mut paths = Vec::new();
+    let mut pending = vec![(root.to_path_buf(), 0)];
+    let mut visited = std::collections::HashSet::new();
+    while let Some((directory, depth)) = pending.pop() {
+        let Ok(canonical) = fs::canonicalize(&directory) else {
+            continue;
+        };
+        if !visited.insert(canonical) {
+            continue;
+        }
+        let path = directory.join("SKILL.md");
+        if let Some(name) = skill_name(&path) {
+            paths.push((name, path));
+            continue;
+        }
+        if depth == 64 {
+            continue;
+        }
+        for item in fs::read_dir(directory).into_iter().flatten().flatten() {
+            if !item.file_name().to_string_lossy().starts_with('.') && item.path().is_dir() {
+                pending.push((item.path(), depth + 1));
+            }
+        }
+    }
+    paths
+}
+
+fn read_skill_metadata(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+fn skill_name(path: &Path) -> Option<String> {
+    let bytes = read_skill_metadata(path, 64 * 1024)?;
+    let mut lines = bytes.split(|byte| *byte == b'\n');
+    if std::str::from_utf8(lines.next()?).ok()?.trim() != "---" {
+        return None;
+    }
+    let mut header = String::new();
+    for line in lines {
+        let line = std::str::from_utf8(line).ok()?;
+        if line.trim() == "---" {
+            #[derive(serde::Deserialize)]
+            struct SkillHeader {
+                name: String,
+            }
+            let fields: SkillHeader = serde_yaml::from_str(&header).ok()?;
+            let name = fields.name.trim();
+            return (!name.is_empty()).then(|| name.to_owned());
+        }
+        header.push_str(line);
+        header.push('\n');
+    }
+    None
+}
+
+fn packaged_skill_paths(package: &Path) -> Vec<(String, PathBuf)> {
+    let legacy = package.join(".codex-plugin/plugin.json");
+    let portable = package.join("plugin.json");
+    let manifest = |path| {
+        let bytes = read_skill_metadata(path, 1024 * 1024)?;
+        serde_json::from_slice::<Value>(&bytes).ok()
+    };
+    let settings = manifest(&portable)
+        .and_then(|manifest| manifest.pointer("/extensions/com.openai").cloned())
+        .or_else(|| manifest(&legacy));
+    let roots = match settings
+        .as_ref()
+        .and_then(|settings| settings.get("skills"))
+    {
+        Some(Value::String(path)) => vec![path.as_str()],
+        Some(Value::Array(paths)) => paths.iter().filter_map(Value::as_str).collect(),
+        _ => vec!["skills"],
+    };
+    roots
         .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|item| {
-            let name = item.file_name().into_string().ok()?;
-            let path = item.path().join("SKILL.md");
-            (valid_part(&name) && path.is_file()).then_some((name, path))
+        .map(Path::new)
+        .filter(|path| {
+            path.components().all(|part| {
+                matches!(
+                    part,
+                    std::path::Component::CurDir | std::path::Component::Normal(_)
+                )
+            })
         })
+        .flat_map(|path| skill_paths(&package.join(path)))
         .collect()
 }
 
@@ -986,19 +1088,9 @@ pub(crate) fn codex_preview(source: &str) -> Result<String> {
     }
 }
 
-fn require_catalog_id(codex: &Codex, id: &str, unique: bool) -> Result<()> {
+fn require_catalog_id(codex: &Codex, id: &str) -> Result<()> {
     let (_, name) = split_id(id)?;
-    let ids = codex.catalog_ids(name)?;
-    if unique {
-        return require_id(id, &unique_plugin(ids)?);
-    }
-    if !ids.iter().any(|entry| entry == id) {
-        return Err(Error::new(
-            "conflict",
-            "The selected plugin is absent from the Codex marketplace",
-        ));
-    }
-    Ok(())
+    require_id(id, &unique_plugin(codex.catalog_ids(name)?)?)
 }
 
 /// A private, per-install copy of the exact package Codex materialized during
@@ -1010,6 +1102,7 @@ struct SelectedCodexPackage {
     source: CatalogSource,
     override_value: String,
     revision: String,
+    checkout: Option<platform::FileIdentity>,
 }
 
 impl SelectedCodexPackage {
@@ -1080,6 +1173,7 @@ impl SelectedCodexPackage {
             source: CatalogSource::Local(staged.path),
             override_value,
             revision: installed.revision,
+            checkout: None,
         };
         // Confirm the installed Codex supports the override before touching the
         // real marketplace. Never fall back to an unpinned real plugin add.
@@ -1151,12 +1245,7 @@ pub(crate) fn codex_install(
             })?;
             SelectedCodexPackage::stage(catalog, id, expected)
         }).transpose()?;
-        codex.confirm_skill_overlap(
-            catalog.ok().flatten(),
-            selected.as_ref(),
-            id,
-            confirm_duplicates,
-        )?;
+        codex.confirm_skill_overlap(selected.as_ref(), id, confirm_duplicates)?;
         let mut installed = if let Some(selected) = selected {
             selected.install(&codex, id)?
         } else {
@@ -1180,7 +1269,9 @@ pub(crate) fn codex_install(
     };
     if let Some(market) = configured {
         require_id(name, &market.name)?;
-        require_catalog_id(&codex, expected_id, selected_revision.is_none())?;
+        if selected_revision.is_none() {
+            require_catalog_id(&codex, expected_id)?;
+        }
         if let Some(revision) = codex.existing_install(expected_id, selected_revision)? {
             return Ok(adopt_install(revision));
         }
@@ -1207,7 +1298,7 @@ pub(crate) fn codex_install(
     let selected = selected_revision
         .map(|expected| {
             SelectedCodexPackage::stage(&source, expected_id, expected).or_else(|error| {
-                if error.code == "conflict"
+                if matches!(error.code, "conflict" | "not_found" | "native_plugin")
                     && let Some(parent) = &checkout_parent
                 {
                     return stage_cached_codex_package(
@@ -1223,12 +1314,6 @@ pub(crate) fn codex_install(
             })
         })
         .transpose()?;
-    codex.confirm_skill_overlap(
-        Some(&source),
-        selected.as_ref(),
-        expected_id,
-        confirm_duplicates,
-    )?;
     if configured.is_none() {
         if selected.is_none() {
             require_id(expected_id, &codex_preview_catalog(&source)?)?;
@@ -1238,18 +1323,73 @@ pub(crate) fn codex_install(
             _ => codex_added_market(&codex, &source)?,
         };
         require_id(name, &added)?;
-        require_catalog_id(&codex, expected_id, selected_revision.is_none())?;
+        if selected.is_none() {
+            require_catalog_id(&codex, expected_id)?;
+        }
+    }
+    if let Some(identity) = selected
+        .as_ref()
+        .and_then(|package| package.checkout.as_ref())
+        && let Some(parent) = &checkout_parent
+        && !codex.catalog_ids(name)?.iter().any(|id| id == expected_id)
+    {
+        codex.verify_home()?;
+        restore_marketplace_checkout(parent, name, identity)?;
+    }
+    if configured.is_none() {
         // Restoring a registration can make an existing plugin visible again.
         if let Some(revision) = codex.existing_install(expected_id, selected_revision)? {
             return Ok(adopt_install(revision));
         }
     }
+    codex.confirm_skill_overlap(selected.as_ref(), expected_id, confirm_duplicates)?;
     let mut installed = match selected {
         Some(selected) => selected.install(&codex, expected_id)?,
         None => codex.install(expected_id, true)?,
     };
     installed.provenance = Some(source.arg().to_owned());
     Ok(installed)
+}
+
+fn marketplace_backups(parent: &Directory, name: &str) -> Result<Vec<String>> {
+    let prefix = marketplace_backup_prefix(name);
+    parent.matching_entries(|entry| {
+        Ok(entry.is_some_and(|entry| {
+            entry
+                .strip_prefix(&prefix)
+                .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        }))
+    })
+}
+
+fn restore_marketplace_checkout(
+    parent: &Directory,
+    name: &str,
+    selected: &platform::FileIdentity,
+) -> Result<()> {
+    let changed = || {
+        Error::new(
+            "ownership",
+            "The selected Codex marketplace checkout changed",
+        )
+    };
+    let mut prior = None;
+    for backup in marketplace_backups(parent, name)? {
+        if parent
+            .entry(&backup)?
+            .is_some_and(|entry| entry.is_dir && entry.identity == *selected)
+        {
+            prior = Some(backup);
+            break;
+        }
+    }
+    let prior = prior.ok_or_else(changed)?;
+    let current = parent
+        .entry(name)?
+        .filter(|entry| entry.is_dir)
+        .ok_or_else(changed)?
+        .identity;
+    parent.exchange_entries(name, &current, &prior, selected)
 }
 
 fn stage_cached_codex_package(
@@ -1261,7 +1401,7 @@ fn stage_cached_codex_package(
 ) -> Result<Option<SelectedCodexPackage>> {
     let try_stage = |checkout: &CodexMarketplaceCheckout| match checkout.stage(id, expected) {
         Ok(package) => Ok(Some(package)),
-        Err(error) if error.code == "conflict" => Ok(None),
+        Err(error) if matches!(error.code, "conflict" | "not_found" | "native_plugin") => Ok(None),
         Err(error) => Err(error),
     };
     if let Some(checkout) = orphan
@@ -1270,15 +1410,7 @@ fn stage_cached_codex_package(
         return Ok(Some(package));
     }
     let (_, name) = split_id(id)?;
-    let prefix = marketplace_backup_prefix(name);
-    let backups = parent.matching_entries(|entry| {
-        Ok(entry.is_some_and(|entry| {
-            entry
-                .strip_prefix(&prefix)
-                .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
-        }))
-    })?;
-    for backup in backups {
+    for backup in marketplace_backups(parent, name)? {
         if let Some(checkout) = CodexMarketplaceCheckout::find(parent, &backup, source)?
             && let Some(package) = try_stage(&checkout)?
         {
@@ -1291,6 +1423,15 @@ fn stage_cached_codex_package(
 pub(crate) fn codex_provenance(home: &Path, generation: &str, id: &str) -> Result<Option<String>> {
     let codex = Codex::open(home, generation)?;
     marketplace_provenance(&codex.marketplaces()?, id)
+}
+
+pub(crate) fn codex_marketplace_missing(
+    home: &Path,
+    generation: &str,
+    source: &CatalogSource,
+) -> Result<bool> {
+    let codex = Codex::open(home, generation)?;
+    Ok(match_market(&codex.marketplaces()?, source)?.is_none())
 }
 
 pub(crate) fn codex_current(

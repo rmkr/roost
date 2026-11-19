@@ -414,8 +414,9 @@ fn operation_preview(
             }
             add_targets(rule, db, Some(store), false, &mut vec![])?;
             keep_native_preview(rule, &preview);
+            let git_marketplace = codex_git_marketplace(rule).is_some();
             rule.targets
-                .retain(|entry| entry.status.installed.is_none());
+                .retain(|entry| sync_target(entry, git_marketplace));
         }
         rules.retain(|rule| !rule.targets.is_empty() || !rule.unresolved.is_empty());
     }
@@ -605,15 +606,28 @@ fn skills_cache(session: &Session, create: bool) -> Result<Directory> {
         .ok_or_else(|| Error::new("not_found", "The selected skill revision is not cached"))
 }
 
+fn codex_git_marketplace(rule: &Rule) -> Option<native::CatalogSource> {
+    match native::source_for("codex", model::native_source(rule, Agent::Codex)).ok()? {
+        native::Source::Catalog(source) if source.is_git() => Some(source),
+        _ => None,
+    }
+}
+
+fn sync_target(entry: &TargetEntry, git_marketplace: bool) -> bool {
+    entry.status.installed.is_none()
+        || (git_marketplace && matches!(entry.target, Target::Codex { .. }))
+}
+
 pub(super) fn sync_rule(
     session: &Session,
     rule: &mut Rule,
     duplicates: super::DuplicateSkills,
 ) -> Result<bool> {
-    if rule
+    let git_marketplace = codex_git_marketplace(rule);
+    if !rule
         .targets
         .iter()
-        .all(|entry| entry.status.installed.is_some())
+        .any(|entry| sync_target(entry, git_marketplace.is_some()))
     {
         return Ok(false);
     }
@@ -639,7 +653,7 @@ pub(super) fn sync_rule(
     let mut failed = false;
     for index in 0..rule.targets.len() {
         let entry = &rule.targets[index];
-        if entry.status.installed.is_some() {
+        if !sync_target(entry, git_marketplace.is_some()) {
             continue;
         }
         if platform::cancelled() {
@@ -657,6 +671,7 @@ pub(super) fn sync_rule(
                 )
             })
         };
+        let already_recorded = entry.status.installed.is_some();
         let result = match &entry.target {
             Target::Claude => approved_id(Agent::Claude).and_then(|id| {
                 native::claude_install(
@@ -666,21 +681,38 @@ pub(super) fn sync_rule(
                     |source| verify_native_mode(rule, &db, Agent::Claude, source),
                 )
                 .map(native_artifact)
+                .map(Some)
             }),
             Target::Codex { profile } => (|| {
                 let id = approved_id(Agent::Codex)?;
                 let home = codex_home(session, profile)?;
-                native::codex_install(
+                let mut expected = rule.codex_revision.as_deref();
+                let mut existing_owner = None;
+                if let Some(Artifact::Native {
+                    revision, owned, ..
+                }) = &entry.status.installed
+                {
+                    let source = git_marketplace.as_ref().expect("recorded Codex Git target");
+                    if !native::codex_marketplace_missing(&home, &profile.generation, source)? {
+                        return Ok(None);
+                    }
+                    expected = Some(revision);
+                    existing_owner = Some(*owned);
+                }
+                let mut install = native::codex_install(
                     &home,
                     &profile.generation,
                     model::native_source(rule, Agent::Codex),
                     id,
-                    rule.codex_revision.as_deref(),
+                    expected,
                     |source| verify_native_mode(rule, &db, Agent::Codex, source),
                     (!matches!(duplicates, super::DuplicateSkills::Allow))
                         .then_some(|paths: &[PathBuf]| duplicates.confirm(&profile.label, paths)),
-                )
-                .map(native_artifact)
+                )?;
+                if let Some(owned) = existing_owner {
+                    install.owned = owned;
+                }
+                Ok(Some(native_artifact(install)))
             })(),
             Target::Skills { repository } => (|| {
                 let staged = staged
@@ -725,14 +757,15 @@ pub(super) fn sync_rule(
                     staged,
                     prior,
                 )
-                .map(|receipt| Artifact::Skills { receipt })
+                .map(|receipt| Some(Artifact::Skills { receipt }))
             })(),
         };
         let codex_target = matches!(rule.targets[index].target, Target::Codex { .. });
         let status = &mut rule.targets[index].status;
         match result {
-            Ok(artifact) => {
-                if codex_target {
+            Ok(None) => continue,
+            Ok(Some(artifact)) => {
+                if codex_target && !already_recorded {
                     rule.codex_revision = Some(artifact.revision().to_owned());
                 }
                 status.installed = Some(artifact);

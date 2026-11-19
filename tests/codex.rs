@@ -627,6 +627,8 @@ elif args[:3]==['plugin','marketplace','add']:
         source=remote
         if not checkout.exists():
             shutil.copytree(os.environ['FAKE_MARKET_ROOT'],checkout)
+            (checkout/'.git').mkdir(exist_ok=True)
+            (checkout/'.git/config').write_text('[remote "origin"]\n url = '+remote+'\n')
     config.write_text(source)
     print(json.dumps({'marketplaceName':'tools'}))
 elif args[:3]==['plugin','marketplace','upgrade']:
@@ -636,10 +638,13 @@ elif args[:3]==['plugin','marketplace','upgrade']:
     (home/'fail-install').write_text('')
     print(json.dumps({'errors':[],'selectedMarketplaces':['tools']}))
 elif args[:2]==['plugin','list']:
-    rows=[{'pluginId':pid,'version':installed.read_text(),'installed':True}] if market and installed.exists() else []
-    available=[{'pluginId':pid}] if market and '--available' in args else []
+    listed=market and not (market/'missing-plugin').exists()
+    rows=[{'pluginId':pid,'version':installed.read_text(),'installed':True}] if listed and installed.exists() else []
+    available=[{'pluginId':pid,'source':{'source':'local','path':str(market)}}] if listed and '--available' in args else []
     print(json.dumps({'installed':rows,'available':available}))
 elif args[:2]==['plugin','add']:
+    if (market/'missing-plugin').exists():
+        sys.exit(1)
     if (home/'fail-install').exists():
         (home/'fail-install').unlink()
         sys.exit(1)
@@ -652,13 +657,21 @@ else:
 fn managed_codex_discloses_overlapping_skill_paths_and_asks_how_to_continue() {
     let f = Fixture::with_fakes("codex-duplicate-skills", &[("codex", GIT_MARKET_CODEX)]);
     let marketplace = f.path.join("marketplace");
-    let bundled = marketplace.join("skills/demo");
+    let bundled = marketplace.join("custom/engineering/bundled");
     fs::create_dir_all(&bundled).unwrap();
-    fs::write(bundled.join("SKILL.md"), "bundled demo").unwrap();
+    fs::write(
+        bundled.join("SKILL.md"),
+        "---\nname: 'demo'\ndescription: Bundled demo\n---\n",
+    )
+    .unwrap();
+    let manifest = marketplace.join(".codex-plugin");
+    fs::create_dir(&manifest).unwrap();
+    fs::write(manifest.join("plugin.json"), r#"{"skills":["./custom/"]}"#).unwrap();
     fs::write(marketplace.join("version"), "1.0").unwrap();
-    let standalone = f.home.join(".agents/skills/demo");
+    let standalone = f.home.join(".agents/skills/renamed");
     fs::create_dir_all(&standalone).unwrap();
-    fs::write(standalone.join("SKILL.md"), "standalone demo").unwrap();
+    let standalone_doc = "---\nname: demo\ndescription: Standalone demo\n---\n";
+    fs::write(standalone.join("SKILL.md"), standalone_doc).unwrap();
     let f = f.with_var("FAKE_MARKET_ROOT", &marketplace);
     f.ok(&["codex", "add", "work"]);
     let output = f.run(&[
@@ -683,8 +696,9 @@ fn managed_codex_discloses_overlapping_skill_paths_and_asks_how_to_continue() {
     );
     let installed = f.root.join("codex/work/installed-version");
     assert!(!installed.exists());
-    assert!(!f.root.join("codex/work/tools-source").exists());
 
+    // The configured checkout still bundles the skill even after upstream removes it.
+    fs::remove_file(bundled.join("SKILL.md")).unwrap();
     let environment = f.command();
     let output = Command::new("/usr/bin/python3")
         .env_clear()
@@ -742,7 +756,7 @@ sys.exit(os.waitstatus_to_exitcode(status))
     assert!(installed.exists());
     assert_eq!(
         fs::read_to_string(standalone.join("SKILL.md")).unwrap(),
-        "standalone demo"
+        standalone_doc
     );
 }
 
@@ -896,6 +910,9 @@ fn recover_unregistered_codex_checkout(with_receipt: bool, fail_once: &str) {
 
     // The checkout blocks registration, and upstream can no longer supply the pin.
     fs::write(marketplace.join("version"), "2.0").unwrap();
+    if with_receipt {
+        fs::write(marketplace.join("missing-plugin"), "").unwrap();
+    }
     let sync = ["plugin", "sync", "example/tools", "--yes", "--json"];
     fs::write(personal.join(fail_once), "").unwrap();
     let failed = f.run(&sync);
@@ -925,7 +942,12 @@ fn recover_unregistered_codex_checkout(with_receipt: bool, fail_once: &str) {
         fs::read_to_string(personal.join("tools-source")).unwrap(),
         "https://github.com/example/tools.git"
     );
-    assert_eq!(fs::read_to_string(orphan.join("version")).unwrap(), "2.0");
+    let (active, saved) = if with_receipt {
+        ("1.0", "2.0")
+    } else {
+        ("2.0", "1.0")
+    };
+    assert_eq!(fs::read_to_string(orphan.join("version")).unwrap(), active);
     let backups = fs::read_dir(orphan.parent().unwrap())
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -940,6 +962,21 @@ fn recover_unregistered_codex_checkout(with_receipt: bool, fail_once: &str) {
     assert_eq!(backups.len(), 1);
     assert_eq!(
         fs::read_to_string(backups[0].join("version")).unwrap(),
-        "1.0"
+        saved
     );
+    if !with_receipt {
+        fs::remove_file(personal.join("tools-source")).unwrap();
+        fs::write(personal.join("fail-install"), "").unwrap();
+        let report = f.json(&sync);
+        let repaired = report["data"]["rules"][0]["targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|target| target["target"]["profile"]["label"] == "codex:personal")
+            .unwrap();
+        assert_eq!(repaired["status"]["installed"]["revision"], pinned);
+        assert_eq!(repaired["status"]["installed"]["owned"], true);
+        assert!(personal.join("tools-source").exists());
+        assert!(personal.join("fail-install").exists());
+    }
 }

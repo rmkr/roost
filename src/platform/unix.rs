@@ -664,6 +664,35 @@ impl Directory {
             .map_err(|e| native_error("rename entry", &destination.path.join(new_name), e))
     }
 
+    pub(crate) fn exchange_entries(
+        &self,
+        first: &str,
+        first_identity: &FileIdentity,
+        second: &str,
+        second_identity: &FileIdentity,
+    ) -> Result<()> {
+        self.verify_namespace()?;
+        if self.entry(first)?.as_ref().map(|entry| &entry.identity) != Some(first_identity)
+            || self.entry(second)?.as_ref().map(|entry| &entry.identity) != Some(second_identity)
+        {
+            return Err(Error::new("ownership", "Checkout changed before exchange"));
+        }
+        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+        return fs::renameat_with(
+            &self.file,
+            first,
+            &self.file,
+            second,
+            fs::RenameFlags::EXCHANGE,
+        )
+        .map_err(|e| native_error("exchange checkouts", &self.path.join(first), e));
+        #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+        Err(Error::new(
+            "unsupported",
+            "Atomic checkout exchange is unavailable",
+        ))
+    }
+
     pub(crate) fn publish_new_entry(
         &self,
         name: &str,
