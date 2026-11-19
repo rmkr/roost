@@ -291,6 +291,63 @@ fn confirmation(title: &str, lines: &[String], yes: bool, interactive: bool) -> 
     }
 }
 
+#[derive(Clone, Copy)]
+enum DuplicateSkills {
+    Ask,
+    Allow,
+    Skip,
+}
+
+impl DuplicateSkills {
+    fn policy(allow: bool, yes: bool, json: bool) -> Self {
+        if allow {
+            Self::Allow
+        } else if !yes && is_interactive(json) {
+            Self::Ask
+        } else {
+            Self::Skip
+        }
+    }
+
+    fn confirm(self, profile: &str, paths: &[PathBuf]) -> Result<()> {
+        if paths.is_empty() || matches!(self, Self::Allow) {
+            return Ok(());
+        }
+        let paths = paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>();
+        let skipped = || {
+            Error::new(
+                "duplicate_skills",
+                format!(
+                    "Skipped {profile} because the plugin overlaps with standalone skills at {}. Move the standalone copies out of the skill folders and retry, or pass --allow-duplicate-skills to keep both.",
+                    paths.join(", ")
+                ),
+            )
+        };
+        if matches!(self, Self::Skip) {
+            return Err(skipped());
+        }
+        let prompt = format!(
+            "The plugin overlaps with standalone skills in {profile}\n  {}\n[S] Keep standalone skills and skip this profile\n[B] Install the plugin alongside the standalone skills\n[C] Cancel remaining installs to resolve the duplicates first\nChoose [S/b/c] ",
+            paths.join("\n  "),
+        );
+        loop {
+            match platform::prompt_line(&prompt)?
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "" | "s" => return Err(skipped()),
+                "b" => return Ok(()),
+                "c" => return Err(Error::cancelled()),
+                _ => {}
+            }
+        }
+    }
+}
+
 fn install_rule(args: &InstallArgs, root: &Path, db: &Database) -> Result<Rule> {
     model::validate_source(&args.source)?;
     let interactive = !args.yes && is_interactive(args.json);
@@ -667,7 +724,8 @@ fn install(args: InstallArgs, data: &mut Value) -> Result<Outcome> {
     }
     work::keep_native_preview(&mut rule, &resolved);
     session.save(&rule)?;
-    let result = work::sync_rule(&session, &mut rule)? || !rule.unresolved.is_empty();
+    let duplicates = DuplicateSkills::policy(args.allow_duplicate_skills, args.yes, args.json);
+    let result = work::sync_rule(&session, &mut rule, duplicates)? || !rule.unresolved.is_empty();
     output(vec![rule], warnings, result, data)
 }
 
@@ -720,21 +778,38 @@ pub(crate) fn command(action: PluginAction, data: &mut Value) -> Result<Outcome>
         PluginAction::List { managed: true, .. } => return work::list(data),
         _ => {}
     }
-    let (job, source, yes, json) = match action {
-        PluginAction::Sync { source, yes, json } => (work::Job::Sync, source, yes, json),
+    let (job, source, yes, json, duplicates) = match action {
+        PluginAction::Sync {
+            source,
+            yes,
+            json,
+            allow_duplicate_skills,
+        } => (
+            work::Job::Sync,
+            source,
+            yes,
+            json,
+            DuplicateSkills::policy(allow_duplicate_skills, yes, json),
+        ),
         PluginAction::Update {
             managed: true,
             plugin,
             yes,
             json,
-        } => (work::Job::Update, plugin, yes, json),
-        PluginAction::Uninstall { source, yes, json } => {
-            (work::Job::Remove, Some(source), yes, json)
+        } => (work::Job::Update, plugin, yes, json, DuplicateSkills::Skip),
+        PluginAction::Uninstall { source, yes, json } => (
+            work::Job::Remove,
+            Some(source),
+            yes,
+            json,
+            DuplicateSkills::Skip,
+        ),
+        PluginAction::Check { source, json } => {
+            (work::Job::Check, source, true, json, DuplicateSkills::Skip)
         }
-        PluginAction::Check { source, json } => (work::Job::Check, source, true, json),
         _ => unreachable!("legacy command sent to managed plugins"),
     };
-    work::dispatch(job, source.as_deref(), yes, json, data)
+    work::dispatch(job, source.as_deref(), yes, json, duplicates, data)
 }
 
 fn output(

@@ -303,6 +303,7 @@ pub(super) fn dispatch(
     source: Option<&str>,
     yes: bool,
     json: bool,
+    duplicates: super::DuplicateSkills,
     data: &mut Value,
 ) -> Result<Outcome> {
     let root = platform::root()?;
@@ -360,7 +361,7 @@ pub(super) fn dispatch(
         }
     }
     drop(store);
-    let result = run(&session, planned, job, data)?;
+    let result = run(&session, planned, job, duplicates, data)?;
     if job == Job::Check && source.is_none() {
         session.edit(|db| {
             db.last_background_check = Some(platform::unix_seconds());
@@ -485,7 +486,13 @@ fn preview_for(rules: &[Rule], db: &Database, job: Job, store: &Store) -> Result
     Ok(rows)
 }
 
-fn run(session: &Session, mut rules: Vec<Rule>, job: Job, data: &mut Value) -> Result<Outcome> {
+fn run(
+    session: &Session,
+    mut rules: Vec<Rule>,
+    job: Job,
+    duplicates: super::DuplicateSkills,
+    data: &mut Value,
+) -> Result<Outcome> {
     let mut warnings = vec![];
     let mut failed = false;
     for rule in &mut rules {
@@ -525,7 +532,7 @@ fn run(session: &Session, mut rules: Vec<Rule>, job: Job, data: &mut Value) -> R
         let result = match job {
             Job::Sync => {
                 session.save(rule)?;
-                sync_rule(session, rule)? || !rule.unresolved.is_empty()
+                sync_rule(session, rule, duplicates)? || !rule.unresolved.is_empty()
             }
             Job::Update => update_rule(session, rule)?,
             Job::Check => check_rule(session, rule, 0)?,
@@ -598,7 +605,11 @@ fn skills_cache(session: &Session, create: bool) -> Result<Directory> {
         .ok_or_else(|| Error::new("not_found", "The selected skill revision is not cached"))
 }
 
-pub(super) fn sync_rule(session: &Session, rule: &mut Rule) -> Result<bool> {
+pub(super) fn sync_rule(
+    session: &Session,
+    rule: &mut Rule,
+    duplicates: super::DuplicateSkills,
+) -> Result<bool> {
     if rule
         .targets
         .iter()
@@ -666,6 +677,8 @@ pub(super) fn sync_rule(session: &Session, rule: &mut Rule) -> Result<bool> {
                     id,
                     rule.codex_revision.as_deref(),
                     |source| verify_native_mode(rule, &db, Agent::Codex, source),
+                    (!matches!(duplicates, super::DuplicateSkills::Allow))
+                        .then_some(|paths: &[PathBuf]| duplicates.confirm(&profile.label, paths)),
                 )
                 .map(native_artifact)
             })(),
@@ -719,7 +732,7 @@ pub(super) fn sync_rule(session: &Session, rule: &mut Rule) -> Result<bool> {
         let status = &mut rule.targets[index].status;
         match result {
             Ok(artifact) => {
-                if codex_target && rule.codex_revision.is_none() {
+                if codex_target {
                     rule.codex_revision = Some(artifact.revision().to_owned());
                 }
                 status.installed = Some(artifact);
@@ -747,8 +760,10 @@ fn check_rule(session: &Session, rule: &mut Rule, offset: usize) -> Result<bool>
         let index = (i + offset) % rule.targets.len();
         let entry = &rule.targets[index];
         let before = entry.status.clone();
+        let before_codex_revision = rule.codex_revision.clone();
         let mut observed = None;
         let mut local_conflict = None;
+        let mut normalized_codex_revision = None;
         let result = match (&entry.target, &entry.status.installed) {
             (Target::Claude, Some(Artifact::Native { id, revision, .. })) => (|| {
                 observed = native::claude_current(&session.root, id)?;
@@ -770,8 +785,15 @@ fn check_rule(session: &Session, rule: &mut Rule, offset: usize) -> Result<bool>
             })(),
             (Target::Codex { profile }, Some(Artifact::Native { id, revision, .. })) => {
                 codex_home(session, profile).and_then(|home| {
-                    observed = native::codex_current(&home, &profile.generation, id)?;
-                    verify_native_drift(revision, &observed)?;
+                    let installed =
+                        native::codex_current(&home, &profile.generation, id, Some(revision))?;
+                    let matches_expected = installed
+                        .as_ref()
+                        .is_some_and(|active| active.matches_expected);
+                    observed = installed.map(|active| active.revision);
+                    if !matches_expected {
+                        verify_native_drift(revision, &observed)?;
+                    }
                     let candidate = native::codex_check(
                         &home,
                         &profile.generation,
@@ -779,21 +801,28 @@ fn check_rule(session: &Session, rule: &mut Rule, offset: usize) -> Result<bool>
                         id,
                     )?;
                     if (observed.as_deref() != Some(revision) || observed != rule.codex_revision)
-                        && observed != native::codex_current(&home, &profile.generation, id)?
+                        && observed
+                            != native::codex_current(&home, &profile.generation, id, None)?
+                                .map(|active| active.revision)
                     {
                         return Err(Error::new(
                             "conflict",
                             "Native plugin revision changed during the check",
                         ));
                     }
+                    if matches_expected && observed.as_deref() != Some(revision) {
+                        normalized_codex_revision.clone_from(&observed);
+                    }
+                    let pin =
+                        if matches_expected && rule.codex_revision.as_deref() == Some(revision) {
+                            observed.as_deref()
+                        } else {
+                            rule.codex_revision.as_deref()
+                        };
                     Ok(candidate.or_else(|| {
                         observed
                             .as_ref()
-                            .filter(|revision| {
-                                rule.codex_revision
-                                    .as_ref()
-                                    .is_some_and(|pin| pin != *revision)
-                            })
+                            .filter(|revision| pin.is_some_and(|pin| pin != *revision))
                             .cloned()
                     }))
                 })
@@ -832,6 +861,14 @@ fn check_rule(session: &Session, rule: &mut Rule, offset: usize) -> Result<bool>
             _ => continue,
         };
         let status = &mut rule.targets[index].status;
+        if let Some(normalized) = normalized_codex_revision
+            && let Some(Artifact::Native { revision, .. }) = &mut status.installed
+        {
+            if rule.codex_revision.as_ref() == Some(revision) {
+                rule.codex_revision = Some(normalized.clone());
+            }
+            *revision = normalized;
+        }
         status.observed_revision = observed;
         failed |= local_conflict.is_some();
         status.local_conflict = local_conflict;
@@ -847,7 +884,13 @@ fn check_rule(session: &Session, rule: &mut Rule, offset: usize) -> Result<bool>
                 status.check_failure = Some(error.to_string());
             }
         }
-        save_checked_status(session, rule, index, &before)?;
+        save_checked_status(
+            session,
+            rule,
+            index,
+            &before,
+            before_codex_revision.as_deref(),
+        )?;
     }
     Ok(failed)
 }
@@ -857,6 +900,7 @@ fn save_checked_status(
     rule: &Rule,
     index: usize,
     before: &super::Entry,
+    before_codex_revision: Option<&str>,
 ) -> Result<()> {
     if session.lock.is_some() {
         return session.save(rule);
@@ -866,22 +910,18 @@ fn save_checked_status(
     };
     let checked = &rule.targets[index];
     session.edit(|db| {
-        if let Some(entry) = db
-            .rules
+        if let Some(saved) = db.rules.iter_mut().find(|saved| {
+            saved.id == rule.id
+                && !saved.removing
+                && saved.skill_revision == rule.skill_revision
+                && saved.codex_revision.as_deref() == before_codex_revision
+        }) && let Some(entry) = saved
+            .targets
             .iter_mut()
-            .find(|saved| {
-                saved.id == rule.id
-                    && !saved.removing
-                    && saved.skill_revision == rule.skill_revision
-            })
-            .and_then(|saved| {
-                saved
-                    .targets
-                    .iter_mut()
-                    .find(|entry| entry.target == checked.target && &entry.status == before)
-            })
+            .find(|entry| entry.target == checked.target && &entry.status == before)
         {
             entry.status.clone_from(&checked.status);
+            saved.codex_revision.clone_from(&rule.codex_revision);
         }
         Ok(())
     })

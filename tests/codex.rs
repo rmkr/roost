@@ -5,7 +5,7 @@ use common::{Fixture, private, s};
 use std::{
     fs,
     os::unix::fs::{PermissionsExt, symlink},
-    process::Stdio,
+    process::{Command, Stdio},
 };
 
 const FILE_AUTH: &str = "cli_auth_credentials_store = \"file\"";
@@ -585,4 +585,361 @@ fn portable_install_rechecks_an_overlapping_native_receipt_without_provenance() 
         );
         assert!(!f.path.join(".agents/skills/demo").exists());
     }
+}
+
+const GIT_MARKET_CODEX: &str = r#"#!/usr/bin/python3
+import json,os,pathlib,shutil,sys
+args=sys.argv[3:]
+home=pathlib.Path(os.environ['CODEX_HOME'])
+config=home/'tools-source'
+checkout=home/'.tmp/marketplaces/tools'
+remote='https://github.com/example/tools.git'
+source=config.read_text() if config.exists() else None
+if args[:1]==['-c']:
+    source=json.loads(args[1].split('source=',1)[1][:-1])
+    args=args[2:]
+market=checkout if source==remote else pathlib.Path(source) if source else None
+installed=home/'installed-version'
+pid='demo@tools'
+def install_package(market):
+    package=market/'package' if (market/'package').is_dir() else market
+    version=(package/'version').read_text()
+    dest=home/'plugins/cache/tools/demo'/version
+    if dest.exists():
+        shutil.rmtree(dest)
+    shutil.copytree(package,dest)
+    if (home/'provider-receipt').exists():
+        shutil.copyfile(home/'provider-receipt',dest/'.codex-marketplace-install.json')
+    installed.write_text(version)
+    return {'pluginId':pid,'version':version}
+
+if args[:3]==['plugin','marketplace','list']:
+    rows=[{'name':'tools','marketplaceSource':{'sourceType':'git' if source==remote else 'local','source':source}}] if source else []
+    print(json.dumps({'marketplaces':rows}))
+elif args[:3]==['plugin','marketplace','add']:
+    source=args[3]
+    if source=='example/tools':
+        if checkout.exists() and not config.exists():
+            sys.exit("marketplace 'tools' is already added from a different source")
+        if (home/'fail-register').exists():
+            (home/'fail-register').unlink()
+            sys.exit(1)
+        source=remote
+        if not checkout.exists():
+            shutil.copytree(os.environ['FAKE_MARKET_ROOT'],checkout)
+    config.write_text(source)
+    print(json.dumps({'marketplaceName':'tools'}))
+elif args[:3]==['plugin','marketplace','upgrade']:
+    shutil.rmtree(checkout)
+    shutil.copytree(os.environ['FAKE_MARKET_ROOT'],checkout)
+    install_package(checkout)
+    (home/'fail-install').write_text('')
+    print(json.dumps({'errors':[],'selectedMarketplaces':['tools']}))
+elif args[:2]==['plugin','list']:
+    rows=[{'pluginId':pid,'version':installed.read_text(),'installed':True}] if market and installed.exists() else []
+    available=[{'pluginId':pid}] if market and '--available' in args else []
+    print(json.dumps({'installed':rows,'available':available}))
+elif args[:2]==['plugin','add']:
+    if (home/'fail-install').exists():
+        (home/'fail-install').unlink()
+        sys.exit(1)
+    print(json.dumps(install_package(market)))
+else:
+    sys.exit(2)
+"#;
+
+#[test]
+fn managed_codex_discloses_overlapping_skill_paths_and_asks_how_to_continue() {
+    let f = Fixture::with_fakes("codex-duplicate-skills", &[("codex", GIT_MARKET_CODEX)]);
+    let marketplace = f.path.join("marketplace");
+    let bundled = marketplace.join("skills/demo");
+    fs::create_dir_all(&bundled).unwrap();
+    fs::write(bundled.join("SKILL.md"), "bundled demo").unwrap();
+    fs::write(marketplace.join("version"), "1.0").unwrap();
+    let standalone = f.home.join(".agents/skills/demo");
+    fs::create_dir_all(&standalone).unwrap();
+    fs::write(standalone.join("SKILL.md"), "standalone demo").unwrap();
+    let f = f.with_var("FAKE_MARKET_ROOT", &marketplace);
+    f.ok(&["codex", "add", "work"]);
+    let output = f.run(&[
+        "plugin",
+        "install",
+        "example/tools",
+        "--agent",
+        "codex",
+        "--all-repos",
+        "--all-profiles",
+        "--yes",
+        "--json",
+    ]);
+    assert!(!output.status.success());
+    let report = common::parsed(&output);
+    let failure = report["data"]["rules"][0]["targets"][0]["status"]["failure"]
+        .as_str()
+        .unwrap();
+    assert!(
+        failure.contains(s(&standalone.join("SKILL.md"))),
+        "{failure}"
+    );
+    let installed = f.root.join("codex/work/installed-version");
+    assert!(!installed.exists());
+    assert!(!f.root.join("codex/work/tools-source").exists());
+
+    let environment = f.command();
+    let output = Command::new("/usr/bin/python3")
+        .env_clear()
+        .envs(
+            environment
+                .get_envs()
+                .filter_map(|(key, value)| value.map(|value| (key, value))),
+        )
+        .args([
+            "-c",
+            r#"
+import errno,os,pty,select,sys,time
+pid,fd=pty.fork()
+if pid==0:
+    os.execv(sys.argv[1],[sys.argv[1],'plugin','sync','example/tools'])
+deadline=time.monotonic()+10
+output=b''
+confirmed=False
+selected=False
+while time.monotonic()<deadline:
+    if not select.select([fd],[],[],0.1)[0]:
+        continue
+    try:
+        data=os.read(fd,8192)
+    except OSError as exc:
+        if exc.errno!=errno.EIO:
+            raise
+        break
+    if not data:
+        break
+    output+=data
+    if b'Continue? [y/N]' in output and not confirmed:
+        os.write(fd,b'y\n')
+        confirmed=True
+    if b'Choose [S/b/c]' in output and not selected:
+        os.write(fd,b'b\n')
+        selected=True
+else:
+    os.kill(pid,9)
+_,status=os.waitpid(pid,0)
+sys.stdout.buffer.write(output)
+sys.exit(os.waitstatus_to_exitcode(status))
+"#,
+            env!("CARGO_BIN_EXE_roost"),
+        ])
+        .output()
+        .unwrap();
+    let prompt = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{prompt}");
+    assert!(
+        prompt.contains("Keep standalone skills and skip this profile"),
+        "{prompt}"
+    );
+    assert!(prompt.contains(s(&standalone.join("SKILL.md"))), "{prompt}");
+    assert!(installed.exists());
+    assert_eq!(
+        fs::read_to_string(standalone.join("SKILL.md")).unwrap(),
+        "standalone demo"
+    );
+}
+
+#[test]
+fn managed_codex_checks_plugin_content_independently_of_marketplace_receipts() {
+    let f = Fixture::with_fakes("codex-receipt", &[("codex", GIT_MARKET_CODEX)]);
+    let marketplace = f.path.join("marketplace");
+    fs::create_dir(&marketplace).unwrap();
+    fs::write(marketplace.join("version"), "1.0").unwrap();
+    let f = f.with_var("FAKE_MARKET_ROOT", &marketplace);
+    f.ok(&["codex", "add", "work"]);
+    let work = f.root.join("codex/work");
+    fs::write(work.join("provider-receipt"), r#"{"ref_name":"main"}"#).unwrap();
+    f.ok(&[
+        "plugin",
+        "install",
+        "example/tools",
+        "--agent",
+        "codex",
+        "--all-repos",
+        "--all-profiles",
+        "--yes",
+    ]);
+    // Roost 0.3.0 included the receipt above in the stored revision.
+    let records = f.root.join("managed-plugins.json");
+    let mut db: serde_json::Value = serde_json::from_slice(&fs::read(&records).unwrap()).unwrap();
+    let rule = &mut db["rules"][0];
+    let legacy = "1.0+roost1.e6666f688833ed99";
+    rule["codex_revision"] = legacy.into();
+    rule["targets"][0]["status"]["installed"]["revision"] = legacy.into();
+    fs::write(&records, serde_json::to_vec(&db).unwrap()).unwrap();
+
+    let check = ["plugin", "check", "example/tools", "--json"];
+    let checked = f.json(&check);
+    let rule = &checked["data"]["rules"][0];
+    let status = &rule["targets"][0]["status"];
+    assert!(status["candidate"].is_null(), "{status:#}");
+    assert_ne!(rule["codex_revision"], legacy);
+    assert_eq!(rule["codex_revision"], status["installed"]["revision"]);
+
+    let package = work.join("plugins/cache/tools/demo/1.0");
+    fs::write(
+        package.join(".codex-marketplace-install.json"),
+        r#"{"ref_name":null}"#,
+    )
+    .unwrap();
+    let checked = f.json(&check);
+    let status = &checked["data"]["rules"][0]["targets"][0]["status"];
+    assert!(status["candidate"].is_null(), "{status:#}");
+
+    fs::write(marketplace.join("payload"), "real change, same version").unwrap();
+    let checked = f.json(&check);
+    let status = &checked["data"]["rules"][0]["targets"][0]["status"];
+    assert!(status["candidate"].is_string(), "{status:#}");
+    f.ok(&["plugin", "update", "--managed", "example/tools", "--yes"]);
+    let checked = f.json(&check);
+    let status = &checked["data"]["rules"][0]["targets"][0]["status"];
+    assert!(status["candidate"].is_null(), "{status:#}");
+}
+
+#[test]
+fn managed_codex_adopts_an_existing_plugin_after_restoring_its_marketplace() {
+    let f = Fixture::with_fakes("codex-adopt-stale-market", &[("codex", GIT_MARKET_CODEX)]);
+    let marketplace = f.path.join("marketplace");
+    fs::create_dir(&marketplace).unwrap();
+    fs::write(marketplace.join("version"), "1.0").unwrap();
+    let f = f.with_var("FAKE_MARKET_ROOT", &marketplace);
+    f.ok(&["codex", "add", "personal"]);
+    let personal = f.root.join("codex/personal");
+    let cached = personal.join("plugins/cache/tools/demo/1.0");
+    fs::create_dir_all(&cached).unwrap();
+    fs::write(cached.join("version"), "1.0").unwrap();
+    fs::write(personal.join("installed-version"), "1.0").unwrap();
+    let orphan = personal.join(".tmp/marketplaces/tools");
+    fs::create_dir_all(&orphan).unwrap();
+    fs::write(
+        orphan.join(".codex-marketplace-install.json"),
+        br#"{"source_type":"git","source":"https://github.com/example/tools.git"}"#,
+    )
+    .unwrap();
+    fs::write(personal.join("fail-install"), "").unwrap();
+    let report = f.json(&[
+        "plugin",
+        "install",
+        "example/tools",
+        "--agent",
+        "codex",
+        "--all-repos",
+        "--all-profiles",
+        "--yes",
+        "--json",
+    ]);
+    assert_eq!(
+        report["data"]["rules"][0]["targets"][0]["status"]["installed"]["owned"],
+        false
+    );
+    assert!(personal.join("fail-install").exists());
+}
+
+#[test]
+fn managed_codex_recovers_an_unregistered_checkout_with_the_pinned_revision() {
+    recover_unregistered_codex_checkout(true, "fail-register");
+}
+
+#[test]
+fn managed_codex_retries_using_the_preserved_git_checkout() {
+    recover_unregistered_codex_checkout(false, "fail-install");
+}
+
+fn recover_unregistered_codex_checkout(with_receipt: bool, fail_once: &str) {
+    let f = Fixture::with_fakes("codex-stale-market", &[("codex", GIT_MARKET_CODEX)]);
+    let marketplace = f.path.join("marketplace");
+    fs::create_dir(&marketplace).unwrap();
+    fs::write(marketplace.join("version"), "1.0").unwrap();
+    let f = f.with_var("FAKE_MARKET_ROOT", &marketplace);
+    f.ok(&["codex", "add", "work"]);
+    let install = [
+        "plugin",
+        "install",
+        "example/tools",
+        "--agent",
+        "codex",
+        "--all-repos",
+        "--all-profiles",
+        "--yes",
+        "--json",
+    ];
+    let rule = f.json(&install);
+    let pinned = rule["data"]["rules"][0]["codex_revision"].as_str().unwrap();
+    assert!(pinned.starts_with("1.0+"));
+
+    f.ok(&["codex", "add", "personal"]);
+    let personal = f.root.join("codex/personal");
+    let orphan = personal.join(".tmp/marketplaces/tools");
+    fs::create_dir_all(&orphan).unwrap();
+    fs::write(orphan.join("version"), "1.0").unwrap();
+    if with_receipt {
+        fs::write(
+            orphan.join(".codex-marketplace-install.json"),
+            br#"{"source_type":"git","source":"https://github.com/example/tools.git","ref_name":"main"}"#,
+        )
+        .unwrap();
+    } else {
+        fs::create_dir(orphan.join(".git")).unwrap();
+        fs::write(
+            orphan.join(".git/config"),
+            b"[remote \"origin\"]\n\turl = https://github.com/example/tools.git\n",
+        )
+        .unwrap();
+    }
+
+    // The checkout blocks registration, and upstream can no longer supply the pin.
+    fs::write(marketplace.join("version"), "2.0").unwrap();
+    let sync = ["plugin", "sync", "example/tools", "--yes", "--json"];
+    fs::write(personal.join(fail_once), "").unwrap();
+    let failed = f.run(&sync);
+    assert!(!failed.status.success());
+    assert!(
+        !personal.join(fail_once).exists(),
+        "sync never reached {fail_once}"
+    );
+    if fail_once == "fail-register" {
+        assert_eq!(fs::read_to_string(orphan.join("version")).unwrap(), "1.0");
+    }
+    let output = f.run(&sync);
+    let report = common::parsed(&output);
+    assert!(output.status.success(), "{report:#}");
+    let target = report["data"]["rules"][0]["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|target| target["target"]["profile"]["label"] == "codex:personal")
+        .unwrap();
+    assert_eq!(target["status"]["installed"]["revision"], pinned);
+    assert_eq!(
+        fs::read_to_string(personal.join("installed-version")).unwrap(),
+        "1.0"
+    );
+    assert_eq!(
+        fs::read_to_string(personal.join("tools-source")).unwrap(),
+        "https://github.com/example/tools.git"
+    );
+    assert_eq!(fs::read_to_string(orphan.join("version")).unwrap(), "2.0");
+    let backups = fs::read_dir(orphan.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with(".roost-backup-tools.")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(backups.len(), 1);
+    assert_eq!(
+        fs::read_to_string(backups[0].join("version")).unwrap(),
+        "1.0"
+    );
 }

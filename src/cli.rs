@@ -270,6 +270,9 @@ pub enum PluginAction {
         source: Option<String>,
         #[arg(long)]
         yes: bool,
+        /// Allow Codex plugins alongside matching standalone skills
+        #[arg(long)]
+        allow_duplicate_skills: bool,
         #[arg(long)]
         json: bool,
     },
@@ -389,6 +392,9 @@ pub struct InstallArgs {
     /// Apply the resolved targets without a terminal confirmation
     #[arg(long)]
     pub yes: bool,
+    /// Allow Codex plugins alongside matching standalone skills
+    #[arg(long, conflicts_with = "skills")]
+    pub allow_duplicate_skills: bool,
     #[arg(long)]
     pub json: bool,
 }

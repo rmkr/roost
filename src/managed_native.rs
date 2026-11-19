@@ -22,6 +22,8 @@ pub(crate) use plugins::{
 };
 
 const CODEX_LOCK: &str = ".roost-plugin-lock";
+const CODEX_MARKET_RECEIPT: &str = ".codex-marketplace-install.json";
+const CODEX_MARKET_RECEIPT_LIMIT: usize = 16 * 1024;
 const LIST_TIMEOUT: Duration = Duration::from_secs(10);
 const MUTATION_TIMEOUT: Duration = Duration::from_secs(130);
 const CONTENT_LIMIT: u64 = 128 * 1024 * 1024;
@@ -306,10 +308,21 @@ pub(crate) fn valid_version(version: &str) -> bool {
 /// Stable fingerprint of the provider version and installed content. Frame all
 /// names and payloads unambiguously, and inspect links without following them.
 pub(crate) fn revision(version: &str, directory: &Directory) -> Result<String> {
-    package_revision(version, directory, false)
+    package_revision(version, directory, PackageFingerprint::Original)
 }
 
-fn package_revision(version: &str, directory: &Directory, relocatable: bool) -> Result<String> {
+#[derive(Clone, Copy)]
+enum PackageFingerprint {
+    Original,
+    Codex,
+    StagedCodex,
+}
+
+fn package_revision(
+    version: &str,
+    directory: &Directory,
+    fingerprint: PackageFingerprint,
+) -> Result<String> {
     if !valid_version(version) {
         return Err(Error::new(
             "native_plugin",
@@ -318,12 +331,20 @@ fn package_revision(version: &str, directory: &Directory, relocatable: bool) -> 
     }
     let mut hash = 0xcbf29ce484222325_u64;
     let mut left = CONTENT_LIMIT;
-    hash_tree(directory, &mut hash, &mut left, 0, relocatable)?;
+    hash_tree(directory, &mut hash, &mut left, 0, fingerprint)?;
     Ok(format!("{version}+roost1.{hash:016x}"))
 }
 
 pub(crate) fn reported_version(revision: &str) -> Option<&str> {
     revision.rsplit_once("+roost1.").map(|(version, _)| version)
+}
+
+fn matches_legacy_codex_revision(expected: &str, version: &str, cache: &Directory) -> Result<bool> {
+    Ok(reported_version(expected) == Some(version)
+        && cache
+            .entry(CODEX_MARKET_RECEIPT)?
+            .is_some_and(|entry| entry.is_file)
+        && revision(version, cache)? == expected)
 }
 
 fn hash_bytes(hash: &mut u64, bytes: &[u8]) {
@@ -343,7 +364,7 @@ fn hash_tree(
     hash: &mut u64,
     left: &mut u64,
     depth: usize,
-    relocatable: bool,
+    fingerprint: PackageFingerprint,
 ) -> Result<()> {
     let invalid = || {
         Error::new(
@@ -360,6 +381,16 @@ fn hash_tree(
         // and reflogs. These differ between independent copies of one plugin.
         names.retain(|name| name != ".git");
     }
+    if depth == 0
+        && !matches!(fingerprint, PackageFingerprint::Original)
+        && directory
+            .entry(CODEX_MARKET_RECEIPT)?
+            .is_some_and(|entry| entry.is_file)
+    {
+        // A Git marketplace whose plugin lives at the checkout root can
+        // copy this provider-generated receipt into the installed package.
+        names.retain(|name| name != CODEX_MARKET_RECEIPT);
+    }
     names.sort_unstable();
     hash_bytes(hash, &(names.len() as u64).to_le_bytes());
     for name in names {
@@ -372,10 +403,10 @@ fn hash_tree(
                 hash,
                 left,
                 depth + 1,
-                relocatable,
+                fingerprint,
             )?;
         } else if entry.is_link {
-            if relocatable {
+            if matches!(fingerprint, PackageFingerprint::StagedCodex) {
                 return Err(Error::new(
                     "unsupported",
                     "Codex cannot safely restage a selected plugin with symbolic links",
@@ -413,16 +444,20 @@ fn hash_tree(
 
 pub(crate) fn require_revision(current: Option<&str>, expected: &str) -> Result<()> {
     if current != Some(expected) {
-        return Err(Error::new(
-            "conflict",
-            "The installed plugin changed since Roost recorded its revision",
-        ));
+        return Err(installed_revision_conflict());
     }
     Ok(())
 }
 
 pub(crate) fn changed_revision(current: &str, candidate: String) -> Option<String> {
     (current != candidate).then_some(candidate)
+}
+
+fn installed_revision_conflict() -> Error {
+    Error::new(
+        "conflict",
+        "The installed plugin changed since Roost recorded its revision",
+    )
 }
 
 pub(crate) fn require_candidate(expected: &str, actual: &str, installed: bool) -> Result<()> {
@@ -444,11 +479,132 @@ struct Codex {
     target: Option<CodexTarget>,
 }
 
+pub(crate) struct CodexRevision {
+    pub revision: String,
+    pub matches_expected: bool,
+}
+
 struct CodexTarget {
     root: PathBuf,
     name: String,
     generation: String,
     lock: File,
+}
+
+struct CodexMarketplaceCheckout {
+    directory: Directory,
+}
+
+fn marketplace_backup_prefix(name: &str) -> String {
+    format!(".roost-backup-{name}.")
+}
+
+fn optional_child(parent: &Directory, name: &str) -> Result<Option<Directory>> {
+    if parent.entry(name)?.is_some_and(|entry| entry.is_dir) {
+        parent.child(name, false).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+impl CodexMarketplaceCheckout {
+    fn find(parent: &Directory, name: &str, source: &CatalogSource) -> Result<Option<Self>> {
+        let Some(directory) = optional_child(parent, name)? else {
+            return Ok(None);
+        };
+        let receipt = match directory.entry(CODEX_MARKET_RECEIPT)? {
+            Some(entry) if !entry.is_file => return Ok(None),
+            _ => directory.read(CODEX_MARKET_RECEIPT, false, CODEX_MARKET_RECEIPT_LIMIT)?,
+        };
+        let recorded = if let Some(receipt) = &receipt {
+            let Ok(record) = serde_json::from_slice::<Value>(receipt) else {
+                return Ok(None);
+            };
+            if record["source_type"] != "git" {
+                return Ok(None);
+            }
+            record["source"].as_str().and_then(CatalogSource::remote)
+        } else {
+            Self::git_origin(&directory)?
+        };
+        Ok((recorded.as_ref() == Some(source)).then_some(Self { directory }))
+    }
+
+    fn git_origin(checkout: &Directory) -> Result<Option<CatalogSource>> {
+        // Recent Codex versions leave the Git checkout without a receipt.
+        // Read only its own config, without includes or Git's URL rewrites.
+        let Some(git_dir) = optional_child(checkout, ".git")? else {
+            return Ok(None);
+        };
+        let Some(config) = git_dir.entry("config")?.filter(|entry| entry.is_file) else {
+            return Ok(None);
+        };
+        let mut command = Command::new("git");
+        git_dir.verify_namespace()?;
+        command
+            .current_dir("/")
+            .env_clear()
+            .args(["config", "--no-includes", "--file"])
+            .arg(git_dir.path.join("config"))
+            .args(["--null", "--get-all", "remote.origin.url"]);
+        let output = match launch::probe(command, "native_plugin", LIST_TIMEOUT) {
+            Ok((output, exit)) if exit.success() => output,
+            Err(error) if error.code == "cancelled" => return Err(error),
+            _ => return Ok(None),
+        };
+        git_dir.verify_namespace()?;
+        if git_dir.entry("config")?.map(|entry| entry.identity) != Some(config.identity) {
+            return Err(Error::new(
+                "ownership",
+                "The Codex marketplace Git config changed",
+            ));
+        }
+        Ok(output
+            .strip_suffix(&[0])
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(CatalogSource::remote))
+    }
+
+    fn register(
+        &self,
+        parent: &Directory,
+        codex: &Codex,
+        name: &str,
+        source: &CatalogSource,
+    ) -> Result<String> {
+        // Codex refuses to register a remote if its checkout exists without a
+        // matching config entry. Preserve it so a failed or interrupted add can
+        // be retried, even if upstream has moved past the selected revision.
+        let backup = format!(
+            "{}{}",
+            marketplace_backup_prefix(name),
+            platform::random_id()?
+        );
+        codex.verify_home()?;
+        if codex
+            .marketplaces()?
+            .iter()
+            .any(|market| market.name == name || market.source.as_ref() == Some(source))
+        {
+            return Err(Error::new(
+                "collision",
+                "The Codex marketplace was configured during recovery",
+            ));
+        }
+        let identity = self.directory.identity()?;
+        parent.publish_new_entry(name, identity.clone(), &backup)?;
+        let added = codex_added_market(codex, source);
+        if added.is_err() && parent.entry(name)?.is_none() {
+            parent.publish_new_entry(&backup, identity, name)?;
+        }
+        added
+    }
+
+    fn stage(&self, id: &str, expected: &str) -> Result<SelectedCodexPackage> {
+        self.directory.verify_namespace()?;
+        let source = CatalogSource::Local(self.directory.path.clone());
+        SelectedCodexPackage::stage(&source, id, expected)
+    }
 }
 
 impl CodexTarget {
@@ -632,6 +788,10 @@ impl Codex {
     }
 
     fn current(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.observe(id, None)?.map(|snapshot| snapshot.revision))
+    }
+
+    fn observe(&self, id: &str, expected: Option<&str>) -> Result<Option<CodexRevision>> {
         let (plugin, market) = split_id(id)?;
         let Some(row) = self.installed_row(id)? else {
             return Ok(None);
@@ -646,7 +806,84 @@ impl Codex {
             .as_str()
             .filter(|v| valid_version(v))
             .ok_or_else(verifiable)?;
-        revision(version, &self.cache(plugin, market, version)?).map(Some)
+        let cache = self.cache(plugin, market, version)?;
+        let revision = package_revision(version, &cache, PackageFingerprint::Codex)?;
+        let matches_expected = if let Some(expected) = expected {
+            expected == revision || matches_legacy_codex_revision(expected, version, &cache)?
+        } else {
+            false
+        };
+        Ok(Some(CodexRevision {
+            revision,
+            matches_expected,
+        }))
+    }
+
+    fn require_revision(&self, id: &str, expected: &str) -> Result<String> {
+        self.observe(id, Some(expected))?
+            .filter(|active| active.matches_expected)
+            .map(|active| active.revision)
+            .ok_or_else(installed_revision_conflict)
+    }
+
+    fn existing_install(&self, id: &str, expected: Option<&str>) -> Result<Option<String>> {
+        let active = self.observe(id, expected)?;
+        if expected.is_some()
+            && active
+                .as_ref()
+                .is_some_and(|active| !active.matches_expected)
+        {
+            return Err(installed_revision_conflict());
+        }
+        Ok(active.map(|active| active.revision))
+    }
+
+    fn confirm_skill_overlap(
+        &self,
+        catalog: Option<&CatalogSource>,
+        selected: Option<&SelectedCodexPackage>,
+        id: &str,
+        confirm: Option<impl FnOnce(&[PathBuf]) -> Result<()>>,
+    ) -> Result<()> {
+        let Some(confirm) = confirm else {
+            return Ok(());
+        };
+        let mut standalone = skill_paths(&self.home.path.join("skills"));
+        if let Ok(home) = platform::home() {
+            standalone.extend(skill_paths(&home.join(".agents/skills")));
+        }
+        if standalone.is_empty() {
+            return Ok(());
+        }
+        let disposable;
+        let package = if let Some(selected) = selected {
+            Path::new(selected.source.arg()).join("package")
+        } else if let Some(catalog) = catalog {
+            disposable = scratch()?;
+            let candidate = Self::scratch(&disposable)?;
+            let (_, market) = split_id(id)?;
+            require_id(market, &codex_added_market(&candidate, catalog)?)?;
+            let installed = candidate.install(id, false)?;
+            let (plugin, market) = split_id(id)?;
+            let version =
+                reported_version(&installed.revision).expect("verified revision has version");
+            candidate.cache(plugin, market, version)?.path
+        } else {
+            return Ok(());
+        };
+        let packaged = skill_paths(&package.join("skills"));
+        let mut overlaps = standalone
+            .into_iter()
+            .filter_map(|(name, path)| {
+                packaged
+                    .iter()
+                    .any(|(bundled, _)| bundled == &name)
+                    .then_some(path)
+            })
+            .collect::<Vec<_>>();
+        overlaps.sort_unstable();
+        overlaps.dedup();
+        confirm(&overlaps)
     }
 
     fn cache(&self, plugin: &str, market: &str, version: &str) -> Result<Directory> {
@@ -698,6 +935,19 @@ impl Codex {
             )
         })
     }
+}
+
+fn skill_paths(root: &Path) -> Vec<(String, PathBuf)> {
+    fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|item| {
+            let name = item.file_name().into_string().ok()?;
+            let path = item.path().join("SKILL.md");
+            (valid_part(&name) && path.is_file()).then_some((name, path))
+        })
+        .collect()
 }
 
 fn codex_rows<'a>(listing: &'a Value, kind: &str) -> Result<&'a [Value]> {
@@ -775,9 +1025,13 @@ impl SelectedCodexPackage {
         let candidate = Codex::scratch(&temporary)?;
         require_id(market, &codex_added_market(&candidate, catalog)?)?;
         let installed = candidate.install(id, false)?;
-        require_candidate(expected, &installed.revision, false)?;
         let version = reported_version(&installed.revision).expect("verified revision has version");
         let cache = candidate.cache(plugin, market, version)?;
+        if installed.revision != expected
+            && !matches_legacy_codex_revision(expected, version, &cache)?
+        {
+            require_candidate(expected, &installed.revision, false)?;
+        }
         let row = candidate
             .installed_row(id)?
             .ok_or_else(|| Error::new("native_plugin", "Codex did not report the staged plugin"))?;
@@ -806,8 +1060,14 @@ impl SelectedCodexPackage {
             fs::remove_dir_all(package.path.join(".git"))
                 .map_err(|e| Error::io("remove staged Git metadata", &package.path, e))?;
         }
-        let actual = package_revision(version, &package, true)?;
-        require_candidate(expected, &actual, false)?;
+        if package
+            .entry(CODEX_MARKET_RECEIPT)?
+            .is_some_and(|entry| entry.is_file)
+        {
+            package.remove(CODEX_MARKET_RECEIPT, false)?;
+        }
+        let actual = package_revision(version, &package, PackageFingerprint::StagedCodex)?;
+        require_candidate(&installed.revision, &actual, false)?;
         let source = staged
             .path
             .to_str()
@@ -826,7 +1086,7 @@ impl SelectedCodexPackage {
         selected.verify_override(&candidate, id)?;
         let reproduced =
             candidate.install_with_override(id, false, Some(&selected.override_value))?;
-        require_candidate(expected, &reproduced.revision, false)?;
+        require_candidate(&selected.revision, &reproduced.revision, false)?;
         Ok(selected)
     }
 
@@ -851,6 +1111,7 @@ pub(crate) fn codex_install(
     expected_id: &str,
     selected_revision: Option<&str>,
     verify_mode: impl FnOnce(Result<Option<&str>>) -> Result<()>,
+    confirm_duplicates: Option<impl FnOnce(&[PathBuf]) -> Result<()>>,
 ) -> Result<NativeInstall> {
     let source = source_for("codex", source)?;
     let (_, name) = split_id(expected_id)?;
@@ -859,7 +1120,7 @@ pub(crate) fn codex_install(
     }
     let codex = Codex::open(home, generation)?;
     if let Source::Id(id) = source {
-        let current = codex.current(id)?;
+        let current = codex.existing_install(id, selected_revision)?;
         let markets = codex.marketplaces();
         let provenance = verify_provenance(
             markets
@@ -869,9 +1130,6 @@ pub(crate) fn codex_install(
             verify_mode,
         )?;
         if let Some(revision) = current {
-            if let Some(expected) = selected_revision {
-                require_revision(Some(&revision), expected)?;
-            }
             return Ok(NativeInstall {
                 id: id.into(),
                 revision,
@@ -879,17 +1137,28 @@ pub(crate) fn codex_install(
                 provenance,
             });
         }
-        let mut installed = if let Some(expected) = selected_revision {
-            let markets = markets?;
-            let catalog = market_for_id(&markets, Source::Id(id), id)?
-                .and_then(|market| market.source.as_ref())
-                .ok_or_else(|| {
+        let catalog = markets
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|markets| market_for_id(markets, Source::Id(id), id))
+            .map(|market| market.and_then(|market| market.source.as_ref()));
+        let selected = selected_revision.map(|expected| {
+            let catalog = catalog.as_ref().map_err(Clone::clone)?.ok_or_else(|| {
                     Error::new(
                         "unsupported",
                         "Codex cannot verify the selected revision without a known marketplace source",
                     )
-                })?;
-            SelectedCodexPackage::stage(catalog, id, expected)?.install(&codex, id)?
+            })?;
+            SelectedCodexPackage::stage(catalog, id, expected)
+        }).transpose()?;
+        codex.confirm_skill_overlap(
+            catalog.ok().flatten(),
+            selected.as_ref(),
+            id,
+            confirm_duplicates,
+        )?;
+        let mut installed = if let Some(selected) = selected {
+            selected.install(&codex, id)?
         } else {
             codex.install(id, true)?
         };
@@ -903,19 +1172,17 @@ pub(crate) fn codex_install(
     verify_mode(Ok(Some(source.arg())))?;
     let markets = codex.marketplaces()?;
     let configured = match_market(&markets, &source)?;
+    let adopt_install = |revision| NativeInstall {
+        id: expected_id.into(),
+        revision,
+        owned: false,
+        provenance: Some(source.arg().to_owned()),
+    };
     if let Some(market) = configured {
         require_id(name, &market.name)?;
         require_catalog_id(&codex, expected_id, selected_revision.is_none())?;
-        if let Some(revision) = codex.current(expected_id)? {
-            if let Some(expected) = selected_revision {
-                require_revision(Some(&revision), expected)?;
-            }
-            return Ok(NativeInstall {
-                id: expected_id.into(),
-                revision,
-                owned: false,
-                provenance: Some(source.arg().to_owned()),
-            });
+        if let Some(revision) = codex.existing_install(expected_id, selected_revision)? {
+            return Ok(adopt_install(revision));
         }
     } else if markets.iter().any(|market| market.name == name) {
         return Err(Error::new(
@@ -923,15 +1190,59 @@ pub(crate) fn codex_install(
             "A different Codex marketplace already uses that name",
         ));
     }
+    let checkout_parent = if source.is_git()
+        && let Some(temp) = optional_child(&codex.home, ".tmp")?
+    {
+        optional_child(&temp, "marketplaces")?
+    } else {
+        None
+    };
+    let orphan = if configured.is_none()
+        && let Some(parent) = &checkout_parent
+    {
+        CodexMarketplaceCheckout::find(parent, name, &source)?
+    } else {
+        None
+    };
     let selected = selected_revision
-        .map(|expected| SelectedCodexPackage::stage(&source, expected_id, expected))
+        .map(|expected| {
+            SelectedCodexPackage::stage(&source, expected_id, expected).or_else(|error| {
+                if error.code == "conflict"
+                    && let Some(parent) = &checkout_parent
+                {
+                    return stage_cached_codex_package(
+                        parent,
+                        orphan.as_ref(),
+                        &source,
+                        expected_id,
+                        expected,
+                    )?
+                    .ok_or(error);
+                }
+                Err(error)
+            })
+        })
         .transpose()?;
+    codex.confirm_skill_overlap(
+        Some(&source),
+        selected.as_ref(),
+        expected_id,
+        confirm_duplicates,
+    )?;
     if configured.is_none() {
         if selected.is_none() {
             require_id(expected_id, &codex_preview_catalog(&source)?)?;
         }
-        require_id(name, &codex_added_market(&codex, &source)?)?;
+        let added = match (&checkout_parent, orphan) {
+            (Some(parent), Some(checkout)) => checkout.register(parent, &codex, name, &source)?,
+            _ => codex_added_market(&codex, &source)?,
+        };
+        require_id(name, &added)?;
         require_catalog_id(&codex, expected_id, selected_revision.is_none())?;
+        // Restoring a registration can make an existing plugin visible again.
+        if let Some(revision) = codex.existing_install(expected_id, selected_revision)? {
+            return Ok(adopt_install(revision));
+        }
     }
     let mut installed = match selected {
         Some(selected) => selected.install(&codex, expected_id)?,
@@ -941,14 +1252,55 @@ pub(crate) fn codex_install(
     Ok(installed)
 }
 
+fn stage_cached_codex_package(
+    parent: &Directory,
+    orphan: Option<&CodexMarketplaceCheckout>,
+    source: &CatalogSource,
+    id: &str,
+    expected: &str,
+) -> Result<Option<SelectedCodexPackage>> {
+    let try_stage = |checkout: &CodexMarketplaceCheckout| match checkout.stage(id, expected) {
+        Ok(package) => Ok(Some(package)),
+        Err(error) if error.code == "conflict" => Ok(None),
+        Err(error) => Err(error),
+    };
+    if let Some(checkout) = orphan
+        && let Some(package) = try_stage(checkout)?
+    {
+        return Ok(Some(package));
+    }
+    let (_, name) = split_id(id)?;
+    let prefix = marketplace_backup_prefix(name);
+    let backups = parent.matching_entries(|entry| {
+        Ok(entry.is_some_and(|entry| {
+            entry
+                .strip_prefix(&prefix)
+                .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        }))
+    })?;
+    for backup in backups {
+        if let Some(checkout) = CodexMarketplaceCheckout::find(parent, &backup, source)?
+            && let Some(package) = try_stage(&checkout)?
+        {
+            return Ok(Some(package));
+        }
+    }
+    Ok(None)
+}
+
 pub(crate) fn codex_provenance(home: &Path, generation: &str, id: &str) -> Result<Option<String>> {
     let codex = Codex::open(home, generation)?;
     marketplace_provenance(&codex.marketplaces()?, id)
 }
 
-pub(crate) fn codex_current(home: &Path, generation: &str, id: &str) -> Result<Option<String>> {
+pub(crate) fn codex_current(
+    home: &Path,
+    generation: &str,
+    id: &str,
+    expected: Option<&str>,
+) -> Result<Option<CodexRevision>> {
     split_id(id)?;
-    Codex::open(home, generation)?.current(id)
+    Codex::open(home, generation)?.observe(id, expected)
 }
 
 pub(crate) fn codex_check(
@@ -972,15 +1324,38 @@ pub(crate) fn codex_check(
             })?;
         (current, catalog)
     };
-    Ok(changed_revision(&current, codex_candidate(catalog, id)?))
+    Ok(changed_revision(
+        &current,
+        codex_candidate(catalog, id, None)?.revision,
+    ))
 }
 
-fn codex_candidate(catalog: CatalogSource, id: &str) -> Result<String> {
+fn codex_candidate(
+    catalog: CatalogSource,
+    id: &str,
+    expected: Option<&str>,
+) -> Result<CodexRevision> {
     let temporary = scratch()?;
     let candidate = Codex::scratch(&temporary)?;
     candidate.add_marketplace(&catalog)?;
     market_for_id(&candidate.marketplaces()?, Source::Catalog(catalog), id)?;
-    Ok(candidate.install(id, false)?.revision)
+    let installed = candidate.install(id, false)?;
+    let (plugin, market) = split_id(id)?;
+    let version = reported_version(&installed.revision).expect("verified revision has version");
+    let matches_expected = if let Some(expected) = expected {
+        expected == installed.revision
+            || matches_legacy_codex_revision(
+                expected,
+                version,
+                &candidate.cache(plugin, market, version)?,
+            )?
+    } else {
+        false
+    };
+    Ok(CodexRevision {
+        revision: installed.revision,
+        matches_expected,
+    })
 }
 
 pub(crate) fn codex_update(
@@ -993,26 +1368,33 @@ pub(crate) fn codex_update(
 ) -> Result<NativeInstall> {
     let source = source_for("codex", source)?;
     let codex = Codex::open(home, generation)?;
-    require_revision(codex.current(id)?.as_deref(), expected_revision)?;
+    let current = codex.require_revision(id, expected_revision)?;
     let markets = codex.marketplaces()?;
     let catalog = market_for_id(&markets, source, id)?.and_then(|m| m.source.as_ref());
-    if let Some(expected) = expected_candidate {
+    let installed_revision = |revision| NativeInstall {
+        id: id.to_owned(),
+        revision,
+        owned: false,
+        provenance: catalog.map(|source| source.arg().to_owned()),
+    };
+    let candidate = if let Some(expected) = expected_candidate {
         let catalog = catalog.cloned().ok_or_else(|| {
             Error::new(
                 "unsupported",
                 "Codex cannot verify a candidate for this marketplace",
             )
         })?;
-        require_candidate(expected, &codex_candidate(catalog, id)?, false)?;
-        require_revision(codex.current(id)?.as_deref(), expected_revision)?;
-    }
-    if expected_candidate == Some(expected_revision) {
-        return Ok(NativeInstall {
-            id: id.to_owned(),
-            revision: expected_revision.to_owned(),
-            owned: false,
-            provenance: catalog.map(|source| source.arg().to_owned()),
-        });
+        let candidate = codex_candidate(catalog, id, Some(expected))?;
+        if !candidate.matches_expected {
+            require_candidate(expected, &candidate.revision, false)?;
+        }
+        codex.require_revision(id, &current)?;
+        Some(candidate.revision)
+    } else {
+        None
+    };
+    if candidate.as_deref() == Some(current.as_str()) {
+        return Ok(installed_revision(current));
     }
     if catalog.is_some_and(CatalogSource::is_git) {
         let (_, market) = split_id(id)?;
@@ -1031,14 +1413,22 @@ pub(crate) fn codex_update(
                 "Codex did not upgrade the selected Git marketplace",
             ));
         }
-        require_revision(codex.current(id)?.as_deref(), expected_revision)?;
+        let refreshed = codex.require_current(id)?;
+        if refreshed != current {
+            // Codex can refresh active plugins as part of a marketplace
+            // upgrade. Accept only the exact package selected by the check.
+            if candidate.as_deref() != Some(refreshed.as_str()) {
+                return Err(installed_revision_conflict());
+            }
+            return Ok(installed_revision(refreshed));
+        }
     }
     // Ownership is decided on initial installation. Updating can also be
     // authorized for an artifact that Roost did not originally install.
     let mut installed = codex.install(id, false)?;
     installed.provenance = catalog.map(|source| source.arg().to_owned());
-    if let Some(expected) = expected_candidate {
-        require_candidate(expected, &installed.revision, true)?;
+    if let Some(expected) = candidate {
+        require_candidate(&expected, &installed.revision, true)?;
     }
     Ok(installed)
 }
@@ -1051,11 +1441,12 @@ pub(crate) fn codex_remove(
 ) -> Result<()> {
     split_id(id)?;
     let codex = Codex::open(home, generation)?;
-    let current = codex.current(id)?;
-    if current.is_none() {
+    let Some(active) = codex.observe(id, Some(expected_revision))? else {
         return Ok(());
+    };
+    if !active.matches_expected {
+        return Err(installed_revision_conflict());
     }
-    require_revision(current.as_deref(), expected_revision)?;
     codex.command("plugin remove", &["plugin", "remove", id, "--json"], false)?;
     if codex.current(id)?.is_some() {
         return Err(Error::new(
@@ -1092,6 +1483,7 @@ mod tests {
             "other@catalog",
             None,
             |_| Ok(()),
+            None::<fn(&[PathBuf]) -> Result<()>>,
         )
         .unwrap_err();
         assert_eq!(error.code, "conflict");
@@ -1168,7 +1560,7 @@ mod tests {
         let edited = revision("1.0.0", &second).unwrap();
         assert_ne!(original, edited);
         assert!(require_revision(Some(&edited), &original).is_err());
-        assert!(package_revision("1.0.0", &first, true).is_err());
+        assert!(package_revision("1.0.0", &first, PackageFingerprint::StagedCodex).is_err());
     }
 
     #[test]
