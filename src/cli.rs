@@ -1,4 +1,5 @@
-use clap::{Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
+use clap::{ArgGroup, Args, CommandFactory, Parser, Subcommand, ValueEnum, error::ErrorKind};
+use clap_complete::engine::ArgValueCompleter;
 use std::{
     ffi::{OsStr, OsString},
     path::PathBuf,
@@ -58,6 +59,7 @@ pub enum Action {
     Run {
         #[arg(long)]
         allow_auth_env: bool,
+        #[arg(add = ArgValueCompleter::new(crate::completion::profile_names))]
         name: String,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         arguments: Vec<OsString>,
@@ -97,6 +99,13 @@ pub enum Action {
         #[arg(long)]
         apply: bool,
     },
+    /// Print a shell script that enables Roost tab completion
+    Completions {
+        #[arg(value_enum)]
+        shell: CompletionShell,
+    },
+    #[command(skip)]
+    Complete { words: Vec<OsString> },
     /// Inspect installation/storage/launcher safety without repairing anything
     Doctor {
         #[arg(long)]
@@ -175,6 +184,7 @@ pub enum Action {
         /// Clear this project's selection
         #[arg(long)]
         forget: bool,
+        #[arg(add = ArgValueCompleter::new(crate::completion::profile_names))]
         name: Option<String>,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         arguments: Vec<OsString>,
@@ -186,6 +196,13 @@ pub enum Action {
         allow_auth_env: bool,
         arguments: Vec<OsString>,
     },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
 }
 
 #[derive(Subcommand, Debug)]
@@ -257,7 +274,17 @@ pub enum PluginAction {
         #[arg(long)]
         managed: bool,
     },
-    /// Install native plugins or portable skills for selected repositories or profiles
+    /// Share a Claude plugin through sets or install for selected targets
+    ///
+    /// Use PLUGIN[@MARKETPLACE] with --set SET to share a Claude plugin with
+    /// profiles subscribed to that set. Use --no-set to install it into the
+    /// shared store without adding it to any set.
+    ///
+    /// For direct installs, choose profiles and repositories. Roost loads
+    /// Claude plugins on CLI launches that match those targets. Native Codex
+    /// plugins require all repositories in the selected Codex profiles. Pass
+    /// --all-repos or choose All repositories in the picker. Use --skills
+    /// --skill NAME to install portable skills into selected Git checkouts.
     Install(InstallArgs),
     /// Check managed installs for updates without changing installed files
     Check {
@@ -290,7 +317,12 @@ pub enum PluginAction {
         #[command(subcommand)]
         action: MarketplaceAction,
     },
-    /// Install a plugin into the store and add it to sets
+    /// Share a Claude plugin with profiles subscribed to a set
+    ///
+    /// Roost installs the plugin in its shared store. At launch, Claude profiles
+    /// subscribed to the selected sets get the plugin. Use --no-set to install it
+    /// into the store only.
+    #[command(hide = true)]
     Add {
         #[arg(value_name = "PLUGIN[@MARKETPLACE]")]
         plugin: String,
@@ -360,8 +392,18 @@ pub(crate) enum Agent {
 }
 
 #[derive(Args, Debug)]
+#[command(group(ArgGroup::new("store_scope").args(["sets", "no_set"]).conflicts_with_all([
+    "here", "repo", "all_repos", "profile", "all_profiles", "agent", "skills", "skill",
+    "dry_run", "yes", "json",
+])))]
 pub struct InstallArgs {
     pub source: String,
+    /// Share a Claude plugin with profiles subscribed to this set (repeatable)
+    #[arg(long = "set", value_name = "SET")]
+    pub sets: Vec<String>,
+    /// Install a Claude plugin into the shared store only
+    #[arg(long)]
+    pub no_set: bool,
     /// Use the repository containing the current directory
     #[arg(long, conflicts_with_all = ["repo", "all_repos"])]
     pub here: bool,
@@ -519,6 +561,11 @@ pub fn parse() -> std::result::Result<Action, clap::Error> {
 }
 
 fn parse_from(args: Vec<OsString>) -> std::result::Result<Action, clap::Error> {
+    if args.get(1).is_some_and(|v| v == "__roost_complete") {
+        return Ok(Action::Complete {
+            words: args.into_iter().skip(2).collect(),
+        });
+    }
     if args.get(1).is_some_and(|v| v == "__roost_launch_v1") {
         if args.len() < 6 || args[5] != "--" {
             return Err(usage(
@@ -548,7 +595,7 @@ fn parse_from(args: Vec<OsString>) -> std::result::Result<Action, clap::Error> {
     // Public run has one boundary: only switches before NAME are manager switches.
     // Clap's normal trailing arguments can still consume a known switch after NAME.
     if args.get(1).is_some_and(|v| v == "run") {
-        let ([allow_auth_env], index) = manager_prefix(&args, ["--allow-auth-env"])?;
+        let ([allow_auth_env], index) = manager_prefix(&args, RUN_FLAGS)?;
         let value = args.get(index).ok_or_else(|| usage("run requires NAME"))?;
         return Ok(Action::Run {
             allow_auth_env,
@@ -593,6 +640,9 @@ pub const CLAUDE_SUBCOMMANDS: [&str; 12] = [
     "ultrareview",
 ];
 
+pub(crate) const RUN_FLAGS: [&str; 1] = ["--allow-auth-env"];
+pub(crate) const SWITCH_FLAGS: [&str; 3] = ["--allow-auth-env", "--no-launch", "--forget"];
+
 /// Bare `roost`: only an optional leading `--allow-auth-env`, then nothing, `--`
 /// and an opaque tail, or an allowlisted Claude subcommand and its arguments. Anything
 /// else is a command or switch for clap.
@@ -619,7 +669,7 @@ fn parse_launch(args: &[OsString]) -> std::result::Result<Option<Action>, clap::
 
 /// Manager switches before NAME, shared by `run` and `switch`: each flag at most
 /// once, and `--help` goes back to clap. Returns the flags and NAME's index.
-fn manager_prefix<const N: usize>(
+pub(crate) fn manager_prefix<const N: usize>(
     args: &[OsString],
     flags: [&str; N],
 ) -> std::result::Result<([bool; N], usize), clap::Error> {
@@ -668,8 +718,7 @@ fn claude_tail(tail: &[OsString]) -> Vec<OsString> {
 /// `switch` shares run's single boundary: manager switches precede NAME and the
 /// tail after NAME (one optional `--` consumed) belongs to Claude.
 fn parse_switch(args: &[OsString]) -> std::result::Result<Action, clap::Error> {
-    let ([allow_auth_env, no_launch, forget], index) =
-        manager_prefix(args, ["--allow-auth-env", "--no-launch", "--forget"])?;
+    let ([allow_auth_env, no_launch, forget], index) = manager_prefix(args, SWITCH_FLAGS)?;
     if [allow_auth_env, no_launch, forget]
         .into_iter()
         .filter(|v| *v)
@@ -706,6 +755,10 @@ fn parse_switch(args: &[OsString]) -> std::result::Result<Action, clap::Error> {
         name,
         arguments,
     })
+}
+
+pub(crate) fn command() -> clap::Command {
+    Cli::command()
 }
 
 pub fn help(command: Option<&str>) -> crate::Result<String> {
