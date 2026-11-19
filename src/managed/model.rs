@@ -260,6 +260,8 @@ pub(super) fn identifier(value: &str) -> bool {
 pub(super) struct Entry {
     pub installed: Option<Artifact>,
     pub failure: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_failure: Option<String>,
     #[serde(default)]
     pub observed_revision: Option<String>,
     #[serde(default)]

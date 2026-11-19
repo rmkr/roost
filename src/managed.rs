@@ -826,7 +826,7 @@ fn output(
             let status = &entry.status;
             let description = if let Some(conflict) = &status.local_conflict {
                 format!("local conflict: {conflict}")
-            } else if let Some(error) = &status.failure {
+            } else if let Some(error) = status.repair_failure.as_ref().or(status.failure.as_ref()) {
                 format!("failed: {error}")
             } else if let Some(candidate) = &status.candidate {
                 let deferred = if status.deferred.as_ref() == Some(candidate) {

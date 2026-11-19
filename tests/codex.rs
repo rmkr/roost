@@ -588,7 +588,7 @@ fn portable_install_rechecks_an_overlapping_native_receipt_without_provenance() 
 }
 
 const GIT_MARKET_CODEX: &str = r#"#!/usr/bin/python3
-import json,os,pathlib,shutil,sys
+import json,os,pathlib,shutil,subprocess,sys
 args=sys.argv[3:]
 home=pathlib.Path(os.environ['CODEX_HOME'])
 config=home/'tools-source'
@@ -650,10 +650,48 @@ elif args[:2]==['plugin','add']:
     if (home/'fail-install').exists():
         (home/'fail-install').unlink()
         sys.exit(1)
+    if home.name=='fresh' and os.environ.get('REGISTER_LATE_PROFILE'):
+        subprocess.run([os.environ['REGISTER_LATE_PROFILE'], 'codex', 'add', 'late'],
+                       stdout=subprocess.DEVNULL, check=True)
     print(json.dumps(install_package(market)))
 else:
     sys.exit(2)
 "#;
+
+#[test]
+fn managed_codex_sync_does_not_install_in_profiles_added_after_approval() {
+    let f = Fixture::with_fakes("codex-sync-approved", &[("codex", GIT_MARKET_CODEX)]);
+    let marketplace = f.path.join("marketplace");
+    fs::create_dir(&marketplace).unwrap();
+    fs::write(marketplace.join("version"), "1.0").unwrap();
+    let f = f.with_var("FAKE_MARKET_ROOT", &marketplace);
+    f.ok(&["codex", "add", "work"]);
+    for source in ["example/tools", "https://github.com/example/tools.git"] {
+        f.ok(&[
+            "plugin",
+            "install",
+            source,
+            "--agent",
+            "codex",
+            "--all-repos",
+            "--all-profiles",
+            "--yes",
+        ]);
+    }
+    f.ok(&["codex", "add", "fresh"]);
+    let output = f
+        .command()
+        .env("REGISTER_LATE_PROFILE", env!("CARGO_BIN_EXE_roost"))
+        .args(["plugin", "sync", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:#}", common::parsed(&output));
+    let late = f.root.join("codex/late");
+    assert!(late.is_dir());
+    assert!(!late.join("installed-version").exists());
+    f.ok(&["plugin", "sync", "--yes"]);
+    assert!(late.join("installed-version").exists());
+}
 
 #[test]
 fn managed_codex_discloses_overlapping_skill_paths_and_asks_how_to_continue() {
@@ -825,12 +863,29 @@ fn managed_codex_checks_plugin_content_independently_of_marketplace_receipts() {
         .unwrap();
     assert!(!failed.status.success());
     assert!(
-        common::parsed(&failed)["data"]["rules"][0]["targets"][0]["status"]["failure"].is_string()
+        common::parsed(&failed)["data"]["rules"][0]["targets"][0]["status"]["repair_failure"]
+            .is_string()
     );
-    let healthy = f.json(&["plugin", "sync", "example/tools", "--json"]);
-    assert!(healthy["data"]["rules"][0]["targets"][0]["status"]["failure"].is_null());
-
     let package = work.join("plugins/cache/tools/demo/1.0");
+    let changed = package.join("unexpected");
+    fs::write(&changed, "local drift").unwrap();
+    let conflict = f.run(&["plugin", "sync", "example/tools", "--yes", "--json"]);
+    assert!(!conflict.status.success());
+    assert!(
+        common::parsed(&conflict)["data"]["rules"][0]["targets"][0]["status"]["repair_failure"]
+            .is_string()
+    );
+    fs::remove_file(changed).unwrap();
+
+    let mut current: serde_json::Value =
+        serde_json::from_slice(&fs::read(&records).unwrap()).unwrap();
+    current["rules"][0]["targets"][0]["status"]["failure"] = "Previous update failed".into();
+    fs::write(&records, serde_json::to_vec(&current).unwrap()).unwrap();
+    let healthy = f.json(&["plugin", "sync", "example/tools", "--json"]);
+    let status = &healthy["data"]["rules"][0]["targets"][0]["status"];
+    assert!(status["repair_failure"].is_null());
+    assert_eq!(status["failure"], "Previous update failed");
+
     fs::write(
         package.join(".codex-marketplace-install.json"),
         r#"{"ref_name":null}"#,

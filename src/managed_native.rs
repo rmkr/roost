@@ -1447,6 +1447,7 @@ pub(crate) fn codex_install_missing(
     generation: &str,
     source: &CatalogSource,
     id: &str,
+    expected: Option<&str>,
 ) -> Result<bool> {
     let codex = Codex::open(home, generation)?;
     let marketplaces = codex.marketplaces()?;
@@ -1454,7 +1455,11 @@ pub(crate) fn codex_install_missing(
         return Ok(true);
     };
     require_id(split_id(id)?.1, &marketplace.name)?;
-    Ok(codex.installed_row(id)?.is_none())
+    if expected.is_some() {
+        Ok(codex.existing_install(id, expected)?.is_none())
+    } else {
+        Ok(codex.installed_row(id)?.is_none())
+    }
 }
 
 pub(crate) fn codex_current(

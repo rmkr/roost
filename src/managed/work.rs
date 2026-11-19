@@ -366,9 +366,11 @@ pub(super) fn dispatch(
     if job == Job::Check {
         planned.clone_from(&current);
     } else {
+        let (current_lines, current_targets) =
+            operation_preview(&planned, &now, job, Some(&store), &codex_plan.repairs)?;
         if serde_json::to_value(&current).ok() != serde_json::to_value(&baseline).ok()
-            || operation_preview(&planned, &now, job, Some(&store), &codex_plan.repairs)?
-                != (lines, targets)
+            || current_lines != lines
+            || current_targets != targets
         {
             return Err(
                 Error::new("ownership", "Managed targets changed since the preview")
@@ -385,14 +387,7 @@ pub(super) fn dispatch(
     if job == Job::Sync && !has_actions {
         return output(current, vec![], false, data);
     }
-    let result = run(
-        &session,
-        planned,
-        job,
-        duplicates,
-        &codex_plan.repairs,
-        data,
-    )?;
+    let result = run(&session, planned, job, duplicates, targets, data)?;
     if job == Job::Check && source.is_none() {
         session.edit(|db| {
             db.last_background_check = Some(platform::unix_seconds());
@@ -425,13 +420,15 @@ fn resolve_pending_repositories(rule: &mut Rule) -> Result<()> {
     Ok(())
 }
 
+type RuleTargets = Vec<(String, Target)>;
+
 fn operation_preview(
     rules: &[Rule],
     db: &Database,
     job: Job,
     store: Option<&Store>,
     repairs: &[(String, Target)],
-) -> Result<(Vec<String>, Vec<Target>)> {
+) -> Result<(Vec<String>, RuleTargets)> {
     if job == Job::Check || rules.is_empty() {
         return Ok((vec![], vec![]));
     }
@@ -457,7 +454,11 @@ fn operation_preview(
     }
     let targets = rules
         .iter()
-        .flat_map(|rule| rule.targets.iter().map(|entry| entry.target.clone()))
+        .flat_map(|rule| {
+            rule.targets
+                .iter()
+                .map(|entry| (rule.id.clone(), entry.target.clone()))
+        })
         .collect();
     Ok((preview_for(&rules, db, job, store)?, targets))
 }
@@ -527,11 +528,31 @@ fn run(
     mut rules: Vec<Rule>,
     job: Job,
     duplicates: super::DuplicateSkills,
-    repairs: &[(String, Target)],
+    mut approved_targets: RuleTargets,
     data: &mut Value,
 ) -> Result<Outcome> {
-    let mut warnings = vec![];
+    let warnings = vec![];
     let mut failed = false;
+    let mut bound_profiles = Vec::<(Profile, Profile)>::new();
+    if job == Job::Sync {
+        let store = session.open(OpenMode::Mutate)?;
+        for (_, target) in &mut approved_targets {
+            if let Target::Codex { profile } = target
+                && profile.legacy_identity.is_some()
+            {
+                if let Some((_, bound)) = bound_profiles
+                    .iter()
+                    .find(|(original, _)| original == profile)
+                {
+                    profile.clone_from(bound);
+                } else {
+                    let original = profile.clone();
+                    profile.bind(&store)?;
+                    bound_profiles.push((original, profile.clone()));
+                }
+            }
+        }
+    }
     for rule in &mut rules {
         if platform::cancelled() {
             return Err(Error::cancelled());
@@ -561,7 +582,22 @@ fn run(
             }
             rule.repositories = repositories;
             rule.unresolved = unresolved;
-            expand(session, rule, &mut warnings)?;
+            for profile in &mut rule.profiles {
+                if let Some((_, bound)) = bound_profiles
+                    .iter()
+                    .find(|(original, _)| original == profile)
+                {
+                    profile.clone_from(bound);
+                }
+            }
+            for (_, target) in approved_targets.iter().filter(|(id, _)| id == &rule.id) {
+                if !rule.targets.iter().any(|entry| &entry.target == target) {
+                    rule.targets.push(TargetEntry {
+                        target: target.clone(),
+                        status: Default::default(),
+                    });
+                }
+            }
             keep_native_preview(rule, &preview);
         } else {
             *rule = saved;
@@ -569,7 +605,7 @@ fn run(
         let result = match job {
             Job::Sync => {
                 session.save(rule)?;
-                let approved = repairs
+                let approved = approved_targets
                     .iter()
                     .filter(|(id, _)| id == &rule.id)
                     .map(|(_, target)| target.clone())
@@ -668,14 +704,24 @@ fn planned_codex_sync(session: &Session, rules: &[Rule]) -> Result<CodexSyncPlan
             continue;
         };
         for entry in &rule.targets {
-            if let (Target::Codex { profile }, Some(Artifact::Native { id, .. })) =
+            if let (Target::Codex { profile }, Some(Artifact::Native { id, revision, .. })) =
                 (&entry.target, &entry.status.installed)
             {
                 let probe = codex_home(session, profile).and_then(|home| {
-                    native::codex_install_missing(&home, &profile.generation, &source, id)
+                    native::codex_install_missing(
+                        &home,
+                        &profile.generation,
+                        &source,
+                        id,
+                        entry
+                            .status
+                            .repair_failure
+                            .as_ref()
+                            .map(|_| revision.as_str()),
+                    )
                 });
                 match probe {
-                    Ok(false) if entry.status.failure.is_some() => {
+                    Ok(false) if entry.status.repair_failure.is_some() => {
                         plan.recovered.push((rule.id.clone(), entry.target.clone()));
                     }
                     Ok(false) => {}
@@ -706,7 +752,7 @@ fn reconcile_codex_failures(
         {
             continue;
         }
-        let (Target::Codex { profile }, Some(Artifact::Native { id, .. })) =
+        let (Target::Codex { profile }, Some(Artifact::Native { id, revision, .. })) =
             (&entry.target, &entry.status.installed)
         else {
             continue;
@@ -716,13 +762,14 @@ fn reconcile_codex_failures(
             &profile.generation,
             &source,
             id,
+            Some(revision),
         )? {
             return Err(Error::new(
                 "conflict",
                 "Codex target changed since sync preview; retry sync",
             ));
         }
-        changed |= entry.status.failure.take().is_some();
+        changed |= entry.status.repair_failure.take().is_some();
     }
     if changed {
         session.save(rule)?;
@@ -731,10 +778,9 @@ fn reconcile_codex_failures(
 }
 
 fn sync_target(entry: &TargetEntry, git_marketplace: bool, approved: Option<&[Target]>) -> bool {
-    entry.status.installed.is_none()
-        || (git_marketplace
-            && matches!(entry.target, Target::Codex { .. })
-            && approved.is_none_or(|targets| targets.contains(&entry.target)))
+    approved.is_none_or(|targets| targets.contains(&entry.target))
+        && (entry.status.installed.is_none()
+            || (git_marketplace && matches!(entry.target, Target::Codex { .. })))
 }
 
 pub(super) fn sync_rule(
@@ -812,7 +858,17 @@ pub(super) fn sync_rule(
                 }) = &entry.status.installed
                 {
                     let source = git_marketplace.as_ref().expect("recorded Codex Git target");
-                    if !native::codex_install_missing(&home, &profile.generation, source, id)? {
+                    if !native::codex_install_missing(
+                        &home,
+                        &profile.generation,
+                        source,
+                        id,
+                        entry
+                            .status
+                            .repair_failure
+                            .as_ref()
+                            .map(|_| revision.as_str()),
+                    )? {
                         return Ok(None);
                     }
                     expected = Some(revision);
@@ -882,8 +938,8 @@ pub(super) fn sync_rule(
         let codex_target = matches!(rule.targets[index].target, Target::Codex { .. });
         let status = &mut rule.targets[index].status;
         match result {
-            Ok(None) if status.failure.take().is_none() => continue,
-            Ok(None) => {}
+            Ok(None) if status.repair_failure.is_none() => continue,
+            Ok(None) => status.repair_failure = None,
             Ok(Some(artifact)) => {
                 if codex_target
                     && (status.installed.is_none()
@@ -892,13 +948,20 @@ pub(super) fn sync_rule(
                 {
                     rule.codex_revision = Some(artifact.revision().to_owned());
                 }
+                if status.installed.is_none() {
+                    status.failure = None;
+                }
                 status.installed = Some(artifact);
-                status.failure = None;
+                status.repair_failure = None;
             }
             Err(error) if error.code == "cancelled" => return Err(error),
             Err(error) => {
                 failed = true;
-                status.failure = Some(error.to_string());
+                if codex_target && status.installed.is_some() {
+                    status.repair_failure = Some(error.to_string());
+                } else {
+                    status.failure = Some(error.to_string());
+                }
             }
         }
         session.save(rule)?;
@@ -1161,6 +1224,7 @@ fn save_updated_rule(
                 entry.status.local_conflict = None;
                 entry.status.observed_revision = None;
                 entry.status.failure = None;
+                entry.status.repair_failure = None;
             }
         }
         Ok(())
@@ -1295,6 +1359,7 @@ fn update_rule(session: &Session, rule: &mut Rule) -> Result<bool> {
                 status.deferred = None;
                 status.failure = None;
                 status.check_failure = None;
+                status.repair_failure = None;
                 status.observed_revision = None;
                 status.local_conflict = None;
             }
