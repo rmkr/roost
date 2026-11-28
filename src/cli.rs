@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
 };
 
-const RECIPES: &str = "First login:\n  roost add work\n  roost run work auth login\n  roost status work\n\nConcurrent sessions (separate terminals):\n  roost run work --name client-a\n  roost run work --name client-b\n  roost run work --resume client-a\n  roost run work --continue\n  roost run work --resume client-a --fork-session\n\nProfiles select configuration contexts, not proven account identities.\nDefault aliases pass through the caller environment.\nClear an owned manager token before relying on native browser login:\n  roost token work --clear\n\nClaude subcommands run with this project's selected profile (picker if none):\n  roost agents, attach, auth, auto-mode, import, kill, logs, mcp,\n  respawn, setup-token, stop, ultrareview\n  roost run NAME <subcommand> uses NAME instead\n";
+const RECIPES: &str = "First login:\n  roost add work\n  roost run work auth login\n  roost status work\n\nConcurrent sessions (separate terminals):\n  roost run work --name client-a\n  roost run work --name client-b\n  roost run work --resume client-a\n  roost run work --continue\n  roost run work --resume client-a --fork-session\n\nProfiles select configuration contexts, not proven account identities.\nDefault aliases pass through the caller environment.\nClear an owned manager token before relying on native browser login:\n  roost token work --clear\n\nClaude subcommands run with this project's selected profile (picker if none):\n  roost agents, attach, auth, auto-mode, import, kill, logs, mcp,\n  respawn, setup-token, stop, ultrareview\n  roost run NAME <subcommand> uses NAME instead\n  roost mcp works with Codex profiles too.\n";
 
 #[derive(Parser)]
 #[command(name="roost", about="Manage Claude and Codex profiles", disable_version_flag=true, disable_help_subcommand=true, after_help=RECIPES)]
@@ -192,7 +192,7 @@ pub enum Action {
     /// Bare `roost`: launch the profile selected for this project.
     #[command(skip)]
     Launch {
-        claude_shortcut: bool,
+        shortcut: bool,
         allow_auth_env: bool,
         arguments: Vec<OsString>,
     },
@@ -661,7 +661,7 @@ fn parse_launch(args: &[OsString]) -> std::result::Result<Option<Action>, clap::
         Some(_) => return Ok(None),
     };
     Ok(Some(Action::Launch {
-        claude_shortcut: args.get(index).is_some_and(|v| v != "--"),
+        shortcut: args.get(index).is_some_and(|v| v != "--"),
         allow_auth_env,
         arguments,
     }))
@@ -762,6 +762,9 @@ pub(crate) fn command() -> clap::Command {
 }
 
 pub fn help(command: Option<&str>) -> crate::Result<String> {
+    if command == Some("mcp") {
+        return Ok("roost mcp runs the selected Claude or Codex profile's MCP command (picker if none).\nUse roost mcp --help for native help, or roost run NAME mcp to target a named profile.\n".into());
+    }
     if let Some(name) = command.filter(|c| CLAUDE_SUBCOMMANDS.contains(c)) {
         return Ok(format!(
             "{name} is a Claude subcommand: roost {name} runs it with this project's selected\nprofile (picker if none). roost run NAME {name} --help shows Claude's help for it.\n"
