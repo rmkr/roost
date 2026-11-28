@@ -102,6 +102,14 @@ Bare `roost` opens an arrow-key picker when the project has no selection, or its
 
 When using a Claude profile, these subcommands can skip the `--`: `agents`, `attach`, `auth`, `auto-mode`, `import`, `kill`, `logs`, `mcp`, `respawn`, `setup-token`, `stop` and `ultrareview`, so `roost agents` runs `claude agents` with the selected profile, or picks one first, and names that profile on stderr. Claude's `doctor`, `plugin`, `update` and `rm` share a name with Roost commands and stay Roost's; reach them with `roost -- doctor` or `roost run NAME rm ID`.
 
+`roost mcp` works with Claude and Codex profiles. For commands that start with `codex mcp` or `claude mcp`, use `roost mcp` and keep the remaining arguments as written. These commands register Browser MCP in the `work` Codex profile.
+
+```sh
+roost switch --no-launch codex:work
+roost mcp add browsermcp -- npx @browsermcp/mcp@latest
+roost mcp list
+```
+
 ## Listing profiles
 
 ```sh

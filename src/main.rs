@@ -610,8 +610,8 @@ fn dispatch(action: Action, data: &mut Value) -> Result<Outcome> {
         Action::Launch {
             allow_auth_env,
             arguments,
-            claude_shortcut,
-        } => select::launch_selected(allow_auth_env, &arguments, claude_shortcut),
+            shortcut,
+        } => select::launch_selected(allow_auth_env, &arguments, shortcut),
         Action::Token { name, stdin, clear } => {
             let root = platform::root()?;
             let selection = {

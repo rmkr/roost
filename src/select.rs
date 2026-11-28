@@ -304,8 +304,10 @@ pub(crate) fn start(
 pub fn launch_selected(
     allow_auth_env: bool,
     arguments: &[OsString],
-    claude_shortcut: bool,
+    shortcut: bool,
 ) -> Result<Outcome> {
+    let mcp_shortcut = shortcut && arguments.first().is_some_and(|a| a == "mcp");
+    let claude_only = shortcut && !mcp_shortcut;
     let key = selection_key()?;
     let root = platform::root()?;
     let store = open_launch(&root)?;
@@ -327,12 +329,12 @@ pub fn launch_selected(
     let (store, profile) = match current {
         Some(profile) => (store, profile),
         None => {
-            let (store, profile, recorded) = pick(store, &root, &key, claude_shortcut)?;
+            let (store, profile, recorded) = pick(store, &root, &key, claude_only)?;
             warn_unrecorded(&profile, recorded);
             (store, profile)
         }
     };
-    if claude_shortcut && matches!(profile, Profile::Codex(_)) {
+    if claude_only && matches!(profile, Profile::Codex(_)) {
         return Err(Error::new(
             "usage",
             format!(
@@ -344,10 +346,11 @@ pub fn launch_selected(
             "Use roost run claude:NAME for Claude, or roost -- ARGS to pass arguments to Codex",
         ));
     }
-    if matches!(profile, Profile::Claude(_))
-        && arguments
-            .first()
-            .is_some_and(|a| cli::CLAUDE_SUBCOMMANDS.iter().any(|c| a == *c))
+    if mcp_shortcut
+        || (matches!(profile, Profile::Claude(_))
+            && arguments
+                .first()
+                .is_some_and(|a| cli::CLAUDE_SUBCOMMANDS.iter().any(|c| a == *c)))
     {
         eprintln!("roost: using profile {}", profile.label());
     }
