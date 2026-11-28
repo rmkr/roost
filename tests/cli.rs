@@ -2229,6 +2229,62 @@ fn codex_picker_remembers_the_home_and_switches_between_providers() {
 }
 
 #[test]
+fn mcp_shortcut_forwards_native_arguments_to_the_selected_provider() {
+    let f = Fixture::with_fakes("mcp-shortcut", &[("codex", FAKE), ("claude", FAKE)]);
+    f.ok(&["codex", "add", "work"]);
+
+    let codex_args = [
+        "mcp",
+        "add",
+        "browsermcp",
+        "--",
+        "npx",
+        "@browsermcp/mcp@latest",
+    ];
+    f.fails(&codex_args, "No profile is selected");
+    let picked = pty_session(&f, &[], &[(&f.path, &codex_args, &["\r"])]);
+    assert_eq!(picked[0]["picker"], true, "{picked}");
+    assert_eq!(picked[0]["exit"], 0, "{picked}");
+    let out = f.ok(&codex_args);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("roost: using profile codex:work"));
+    let probe = launched(&out);
+    assert_eq!(probe["env"]["CODEX_HOME"], json!(f.root.join("codex/work")));
+    assert_eq!(
+        probe["arguments"],
+        json!([
+            "-c",
+            "cli_auth_credentials_store = \"file\"",
+            "mcp",
+            "add",
+            "browsermcp",
+            "--",
+            "npx",
+            "@browsermcp/mcp@latest"
+        ])
+    );
+    f.fails(&["agents"], "requires a Claude profile");
+
+    f.add("work");
+    f.ok(&["switch", "--no-launch", "claude:work"]);
+    let claude_args = [
+        "mcp",
+        "add",
+        "--scope",
+        "user",
+        "browsermcp",
+        "--",
+        "npx",
+        "@browsermcp/mcp@latest",
+    ];
+    let probe = launched(&f.ok(&claude_args));
+    assert_eq!(
+        probe["env"]["CLAUDE_CONFIG_DIR"],
+        json!(f.root.join("profiles/work"))
+    );
+    assert_eq!(probe["arguments"], json!(claude_args));
+}
+
+#[test]
 fn codex_run_overrides_inherited_home_and_skips_unsafe_homes() {
     let f = Fixture::with_fakes("codex-run", &[("codex", FAKE)])
         .with_var("CODEX_HOME", "/incoming/home")
