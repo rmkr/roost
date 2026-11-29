@@ -10,7 +10,9 @@
 
 use super::{
     Artifact, Directory, LIMIT, Operation, Result, Role, Store, encode, err, recovery,
+    replace_marker,
     side::{PLUGIN_STORE, Reserved},
+    try_upgrade_marker,
 };
 use crate::platform::{Entry, FileIdentity};
 use serde::{Deserialize, Serialize};
@@ -27,17 +29,21 @@ struct StoreMarker {
 }
 
 impl Store {
-    fn store_marker_valid(&self, store: &Directory) -> Result<bool> {
+    fn verified_store_marker(&self, store: &Directory) -> Result<Option<StoreMarker>> {
         let Some(bytes) = store.read(STORE_MARKER, true, LIMIT)? else {
-            return Ok(false);
+            return Ok(None);
         };
-        Ok(
-            serde_json::from_slice::<StoreMarker>(&bytes).is_ok_and(|m| {
-                m.schema_version == 1
-                    && m.root_id == self.root_id
-                    && store.identity().is_ok_and(|i| i == m.directory_identity)
-            }),
-        )
+        let Ok(marker) = serde_json::from_slice::<StoreMarker>(&bytes) else {
+            return Ok(None);
+        };
+        if marker.schema_version == 1
+            && marker.root_id == self.root_id
+            && store.matches_marker(&marker.directory_identity)?
+        {
+            Ok(Some(marker))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Opens the plugin store without following links; `None` when it was never
@@ -46,7 +52,7 @@ impl Store {
         let Some(store) = self.reserved_dir(Reserved::PluginStore, false)? else {
             return Ok(None);
         };
-        if !self.store_marker_valid(&store)? {
+        let Some(marker) = self.verified_store_marker(&store)? else {
             return Err(err(
                 "ownership",
                 format!(
@@ -55,8 +61,39 @@ impl Store {
                 ),
             )
             .next("Preserve the directory for inspection; run roost doctor"));
-        }
+        };
+        try_upgrade_marker(self, &store, STORE_MARKER, &marker, || {
+            self.upgraded_store_marker(&store, &marker)
+        })?;
         Ok(Some(store))
+    }
+
+    fn upgraded_store_marker(
+        &self,
+        store: &Directory,
+        marker: &StoreMarker,
+    ) -> Result<Option<StoreMarker>> {
+        Ok(self
+            .upgraded_identity(store, &marker.directory_identity)?
+            .map(|directory_identity| StoreMarker {
+                directory_identity,
+                ..marker.clone()
+            }))
+    }
+
+    pub(super) fn upgrade_plugin_store_marker(&self) -> Result<()> {
+        let Some(store) = self.reserved_dir(Reserved::PluginStore, false)? else {
+            return Ok(());
+        };
+        if let Some(marker) = self.verified_store_marker(&store)? {
+            if let Some(after) = self.upgraded_store_marker(&store, &marker)? {
+                replace_marker(self, &store, STORE_MARKER, &marker, &after)?;
+            } else if !matches!(marker.directory_identity, FileIdentity::MacosVolume { .. }) {
+                return Err(err("ownership", "No volume UUID for the plugin store"));
+            }
+            store.sync()?;
+        }
+        Ok(())
     }
 
     /// Returns the marked plugin store, creating it on first use through the
@@ -72,11 +109,11 @@ impl Store {
             PLUGIN_STORE,
             Role::Store,
             STORE_MARKER,
-            |root_id, directory_identity| {
+            |root_id, directory, _| {
                 encode(&StoreMarker {
                     schema_version: 1,
                     root_id,
-                    directory_identity,
+                    directory_identity: directory.persistent_identity()?,
                 })
             },
         )
@@ -92,7 +129,9 @@ impl Store {
         if !entry.is_dir {
             return Ok(false);
         }
-        self.store_marker_valid(&parent.child(name, true)?)
+        Ok(self
+            .verified_store_marker(&parent.child(name, true)?)?
+            .is_some())
     }
 
     /// Validates a `store` journal destination: exactly `<root>/plugin-store`.

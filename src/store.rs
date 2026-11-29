@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     fs::File,
+    io::Read,
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -71,7 +72,7 @@ pub struct Registry {
     pub generation: u64,
     pub registrations: Vec<Registration>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct RootMarker {
     schema_version: u32,
@@ -248,6 +249,7 @@ fn validate_identity(identity: &FileIdentity) -> Result<()> {
     let decimal = |s: &str| s.parse::<u64>().is_ok_and(|n| n.to_string() == s);
     let valid = match identity {
         FileIdentity::Unix { device, inode } => decimal(device) && decimal(inode),
+        FileIdentity::MacosVolume { .. } => false,
     };
     if !valid {
         return Err(err(
@@ -315,6 +317,115 @@ fn read_record<T: for<'de> Deserialize<'de>>(dir: &Directory, name: &str) -> Res
         })?,
         name,
     )
+}
+
+/// Replace a verified marker under the held root lock.
+fn replace_marker<T: for<'de> Deserialize<'de> + Serialize + PartialEq>(
+    store: &Store,
+    directory: &Directory,
+    name: &str,
+    before: &T,
+    after: &T,
+) -> Result<()> {
+    let check_directory = || {
+        store.side_ready()?;
+        verify_private_marker_directory(directory)
+    };
+    check_directory()?;
+    let original = verify_marker_file(directory, name, before)?;
+    let temp = format!(".roost-state-{}.tmp", platform::random_id()?);
+    let staged = directory.stage_private_file(&temp, &encode(after)?, check_directory)?;
+    let is_staged = |name| {
+        directory.entry(name).map(|entry| {
+            entry.is_some_and(|entry| entry.identity == staged && entry.is_file && entry.nlink == 1)
+        })
+    };
+    let replace = || {
+        check_directory()?;
+        if verify_marker_file(directory, name, before)? != original {
+            return Err(err("ownership", "Ownership marker changed during upgrade"));
+        }
+        if verify_marker_file(directory, &temp, after)? != staged {
+            return Err(err("ownership", "Staged ownership marker changed"));
+        }
+        directory.rename(&temp, directory, name)?;
+        check_directory()?;
+        if verify_marker_file(directory, name, after)? != staged {
+            return Err(err("ownership", "Published ownership marker changed"));
+        }
+        Ok(())
+    };
+    if let Err(error) = replace() {
+        if check_directory().is_ok() && is_staged(&temp).unwrap_or(false) {
+            let _ = directory.remove(&temp, false);
+        }
+        return Err(error);
+    }
+    directory.sync()
+}
+
+fn verify_private_marker_directory(directory: &Directory) -> Result<()> {
+    let reopened = Directory::open(&directory.path, true)?;
+    if reopened.identity()? != directory.identity()? {
+        return Err(err("ownership", "Marker directory changed during upgrade"));
+    }
+    Ok(())
+}
+
+fn verify_marker_file<T: for<'de> Deserialize<'de> + PartialEq>(
+    directory: &Directory,
+    name: &str,
+    expected: &T,
+) -> Result<FileIdentity> {
+    let file = directory.open_file(name, true, false)?;
+    let identity = platform::file_identity(&file)?;
+    let mut bytes = Vec::new();
+    file.take((LIMIT as u64) + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| Error::io("read ownership marker", &directory.path.join(name), error))?;
+    if bytes.len() > LIMIT
+        || parse::<T>(&bytes, name)? != *expected
+        || !directory
+            .entry(name)?
+            .is_some_and(|entry| entry.identity == identity && entry.is_file && entry.nlink == 1)
+    {
+        return Err(err("ownership", "Ownership marker changed during upgrade"));
+    }
+    Ok(identity)
+}
+
+/// A failed optional migration may leave the prior marker or publish its
+/// successor before a flush fails. Keep using the directory only with that
+/// exact proof and a still-private, unchanged directory.
+fn try_upgrade_marker<T: for<'de> Deserialize<'de> + Serialize + PartialEq>(
+    store: &Store,
+    directory: &Directory,
+    name: &str,
+    before: &T,
+    prepare: impl FnOnce() -> Result<Option<T>>,
+) -> Result<()> {
+    let mut successor = None;
+    let upgrade = (|| {
+        successor = prepare()?;
+        if let Some(after) = &successor {
+            replace_marker(store, directory, name, before, after)?;
+        }
+        Ok::<_, Error>(())
+    })();
+    if let Err(error) = upgrade {
+        store.check_root()?;
+        verify_private_marker_directory(directory)?;
+        let current: T = read_record(directory, name)?;
+        if current != *before && successor.as_ref() != Some(&current) {
+            return Err(err("ownership", "Ownership marker changed during upgrade"));
+        }
+        verify_marker_file(directory, name, &current)?;
+        eprintln!(
+            "warning: Could not finish ownership marker upgrade: {}",
+            error.message
+        );
+    }
+    Ok(())
 }
 fn state(identity: FileIdentity) -> ObjectState {
     ObjectState {
@@ -492,7 +603,7 @@ impl Store {
             let m = RootMarker {
                 schema_version: 1,
                 root_id: platform::random_id()?,
-                root_identity: directory.identity()?,
+                root_identity: directory.persistent_identity()?,
             };
             directory.write_new(MARKER, &encode(&m)?, 0o600)?;
             directory.sync()?;
@@ -500,7 +611,7 @@ impl Store {
         };
         if marker.schema_version != 1
             || !valid_id(&marker.root_id)
-            || marker.root_identity != directory.identity()?
+            || !directory.matches_marker(&marker.root_identity)?
         {
             return Err(err(
                 "ownership",
@@ -563,7 +674,7 @@ impl Store {
             .transpose()?;
         let mut store = Self {
             root,
-            root_id: marker.root_id,
+            root_id: marker.root_id.clone(),
             registry,
             directory,
             profiles_dir,
@@ -616,11 +727,50 @@ impl Store {
         }
         store.validate_registry()?;
         store.check_residue()?;
+        try_upgrade_marker(&store, &store.directory, MARKER, &marker, || {
+            if let Some(root_identity) =
+                store.upgraded_identity(&store.directory, &marker.root_identity)?
+            {
+                store.upgrade_codex_markers()?;
+                store.upgrade_plugin_store_marker()?;
+                Ok(Some(RootMarker {
+                    root_identity,
+                    ..marker.clone()
+                }))
+            } else {
+                Ok(None)
+            }
+        })?;
         Ok(store)
     }
 
     pub fn pending(&self) -> bool {
         self.intent.is_some()
+    }
+
+    /// Call only after validating a marker. A legacy marker must still match
+    /// the current device and inode before it can be promoted to a volume UUID.
+    fn upgraded_identity(
+        &self,
+        directory: &Directory,
+        recorded: &FileIdentity,
+    ) -> Result<Option<FileIdentity>> {
+        if !cfg!(target_os = "macos")
+            || self.mode == OpenMode::Read
+            || self.pending()
+            || !matches!(recorded, FileIdentity::Unix { .. })
+        {
+            return Ok(None);
+        }
+        if !directory.matches_marker(recorded)? {
+            return Err(err(
+                "ownership",
+                "Directory identity changed before marker upgrade",
+            ));
+        }
+        self.side_ready()?;
+        let current = directory.persistent_identity()?;
+        Ok(matches!(current, FileIdentity::MacosVolume { .. }).then_some(current))
     }
     pub fn find(&self, name: &str, retained: bool) -> Result<&Registration> {
         validate_name(name)?;
@@ -722,7 +872,7 @@ impl Store {
         let m: RootMarker = read_record(&self.directory, MARKER)?;
         if m.schema_version != 1
             || m.root_id != self.root_id
-            || m.root_identity != self.directory.identity()?
+            || !self.directory.matches_marker(&m.root_identity)?
         {
             return Err(err("ownership", "Root ownership changed"));
         }
@@ -1432,7 +1582,7 @@ impl Store {
         name: &str,
         role: Role,
         marker_name: &str,
-        marker: impl FnOnce(String, FileIdentity) -> Result<Vec<u8>>,
+        marker: impl FnOnce(String, &Directory, FileIdentity) -> Result<Vec<u8>>,
     ) -> Result<Directory> {
         let stage = self.begin(operation, id)?;
         // Exclusive creation: an object appearing meanwhile fails here.
@@ -1447,7 +1597,11 @@ impl Store {
             action: Action::Create,
             completed: false,
         })?;
-        created.write_new(marker_name, &marker(self.root_id.clone(), identity)?, 0o600)?;
+        created.write_new(
+            marker_name,
+            &marker(self.root_id.clone(), &created, identity)?,
+            0o600,
+        )?;
         created.sync()?;
         parent.unwrap_or(&self.directory).sync()?;
         self.commit(self.registry.clone(), &stage)?;
@@ -2663,6 +2817,162 @@ mod tests {
             let _ = fs::remove_dir_all(&self.base);
         }
     }
+
+    #[test]
+    fn failed_marker_upgrade_requires_the_verified_marker_to_remain() {
+        let f = Fixture::new();
+        let store = f.open();
+        let directory = &store.directory;
+        let marker: RootMarker = read_record(directory, MARKER).unwrap();
+        let failed = || Err(err("io", "Simulated migration failure"));
+        try_upgrade_marker(&store, directory, MARKER, &marker, failed).unwrap();
+        assert_eq!(
+            read_record::<RootMarker>(directory, MARKER).unwrap(),
+            marker
+        );
+
+        let error = try_upgrade_marker(&store, directory, MARKER, &marker, || {
+            let changed = RootMarker {
+                root_id: platform::random_id().unwrap(),
+                ..marker.clone()
+            };
+            fs::write(directory.path.join(MARKER), encode(&changed).unwrap()).unwrap();
+            failed()
+        })
+        .unwrap_err();
+        assert_eq!(error.code, "ownership");
+    }
+
+    #[test]
+    fn marker_upgrade_requires_private_directory_and_pinned_lock() {
+        let f = Fixture::new();
+        let store = f.open();
+        let home = store.add_codex_home("work").unwrap();
+        let directory = Directory::open(&home, true).unwrap();
+        let name = ".roost-codex.json";
+        let marker: serde_json::Value = read_record(&directory, name).unwrap();
+        let mut after = marker.clone();
+        after["schema_version"] = 2.into();
+
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(replace_marker(&store, &directory, name, &marker, &after).is_err());
+        fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            read_record::<serde_json::Value>(&directory, name).unwrap(),
+            marker
+        );
+
+        fs::rename(f.root.join(LOCK), f.root.join("original-lock")).unwrap();
+        store.directory.write_new(LOCK, b"", 0o600).unwrap();
+        assert!(replace_marker(&store, &directory, name, &marker, &after).is_err());
+        assert_eq!(
+            read_record::<serde_json::Value>(&directory, name).unwrap(),
+            marker
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ownership_markers_upgrade_to_volume_uuid_without_claiming_stale_objects() {
+        let f = Fixture::new();
+        let mut store = f.open();
+        let codex = store.add_codex_home("work").unwrap();
+        let plugins = store.ensure_plugin_store().unwrap().path;
+        drop(store);
+
+        let markers = [
+            (f.root.join(MARKER), "root_identity"),
+            (codex.join(".roost-codex.json"), "directory_identity"),
+            (plugins.join(".roost-store.json"), "directory_identity"),
+        ];
+        let mut stable = Vec::new();
+        for (path, key) in &markers {
+            let marker: serde_json::Value =
+                serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(marker[key]["platform"], "macos_volume");
+            let mut legacy = marker.clone();
+            legacy[key] = serde_json::to_value(
+                Directory::open(path.parent().unwrap(), true)
+                    .unwrap()
+                    .identity()
+                    .unwrap(),
+            )
+            .unwrap();
+            fs::write(path, encode(&legacy).unwrap()).unwrap();
+            stable.push(marker);
+        }
+
+        let read = Store::open(&f.root, false, OpenMode::Read).unwrap();
+        read.codex_home("work").unwrap();
+        read.plugin_store().unwrap().unwrap();
+        drop(read);
+        for (path, key) in &markers {
+            let marker: serde_json::Value =
+                serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(marker[key]["platform"], "unix");
+        }
+
+        let (root_path, key) = &markers[0];
+        let legacy = fs::read(root_path).unwrap();
+        let mut stale: serde_json::Value = serde_json::from_slice(&legacy).unwrap();
+        stale[key]["device"] = "0".into();
+        fs::write(root_path, encode(&stale).unwrap()).unwrap();
+        assert_eq!(
+            Store::open(&f.root, false, OpenMode::Launch)
+                .err()
+                .unwrap()
+                .code,
+            "ownership"
+        );
+        fs::write(root_path, &legacy).unwrap();
+
+        let child_marker = &markers[1].0;
+        for mode in [0o000, 0o644] {
+            fs::set_permissions(child_marker, fs::Permissions::from_mode(mode)).unwrap();
+            drop(Store::open(&f.root, false, OpenMode::Launch).unwrap());
+            assert_eq!(fs::read(root_path).unwrap(), legacy);
+        }
+        fs::set_permissions(child_marker, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let config = codex.join("config.toml");
+        let config_bytes = fs::read(&config).unwrap();
+        fs::remove_file(&config).unwrap();
+        let unrelated = f.root.join("codex/readme");
+        fs::write(&unrelated, b"untouched").unwrap();
+        let scratch = f.root.join("codex/scratch");
+        fs::create_dir(&scratch).unwrap();
+        fs::set_permissions(&scratch, fs::Permissions::from_mode(0o755)).unwrap();
+        let launch = Store::open(&f.root, false, OpenMode::Launch).unwrap();
+        assert_eq!(fs::read(unrelated).unwrap(), b"untouched");
+        assert_eq!(
+            fs::metadata(scratch).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert!(launch.codex_home("work").is_err());
+        fs::write(config, config_bytes).unwrap();
+        launch.codex_home("work").unwrap();
+        launch.plugin_store().unwrap().unwrap();
+        drop(launch);
+        for ((path, _), expected) in markers.iter().zip(&stable) {
+            let actual: serde_json::Value =
+                serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(actual, *expected);
+        }
+
+        for (field, wrong_value) in [("uuid", "00000000000040008000000000000000"), ("inode", "0")] {
+            let mut wrong = stable[0].clone();
+            wrong[key][field] = wrong_value.into();
+            fs::write(root_path, encode(&wrong).unwrap()).unwrap();
+            assert_eq!(
+                Store::open(&f.root, false, OpenMode::Launch)
+                    .err()
+                    .unwrap()
+                    .code,
+                "ownership"
+            );
+        }
+    }
+
     fn alias(name: &str) -> Registration {
         Registration {
             registration_id: platform::random_id().unwrap(),

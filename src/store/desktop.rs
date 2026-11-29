@@ -145,7 +145,7 @@ impl Store {
             &id,
             Role::DesktopData,
             DESKTOP_MARKER,
-            |root_id, directory_identity| {
+            |root_id, _, directory_identity| {
                 encode(&DesktopMarker {
                     schema_version: 1,
                     root_id,
