@@ -1,4 +1,7 @@
-use super::{Directory, FileIdentity, Result, Store, encode, err, read_record, side::Reserved};
+use super::{
+    Directory, FileIdentity, LIMIT, Result, Store, encode, err, replace_marker, side::Reserved,
+    try_upgrade_marker,
+};
 use crate::platform;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -8,7 +11,7 @@ const GENERATION: &str = ".roost-codex-generation";
 const CONFIG: &str = "config.toml";
 pub(crate) const FILE_AUTH: &str = "cli_auth_credentials_store = \"file\"";
 
-#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct HomeMarker {
     schema_version: u32,
@@ -60,7 +63,7 @@ impl Store {
             schema_version: 1,
             root_id: self.root_id.clone(),
             name: name.to_owned(),
-            directory_identity: home.identity()?,
+            directory_identity: home.persistent_identity()?,
         })
     }
 
@@ -99,28 +102,21 @@ impl Store {
         let home = parent
             .child(name, true)
             .map_err(|e| if e.code == "not_found" { missing() } else { e })?;
-        let marker: HomeMarker = read_record(&home, MARKER).map_err(|e| {
-            if e.code == "not_found" {
-                err(
-                    "ownership",
-                    format!("Codex home {name} has no Roost marker"),
-                )
-            } else {
-                e
-            }
-        })?;
-        if marker != self.codex_marker(name, &home)? {
-            return Err(err(
+        let marker = self.verified_codex_marker(name, &home)?.ok_or_else(|| {
+            err(
                 "ownership",
                 format!("Codex home {name} does not match its Roost marker"),
-            ));
-        }
+            )
+        })?;
         home.open_file(CONFIG, false, false)?;
         if home.entry("auth.json")?.is_some() {
             home.open_file("auth.json", true, false)?;
         }
         self.check_root()?;
         home.verify_namespace()?;
+        try_upgrade_marker(self, &home, MARKER, &marker, || {
+            self.upgraded_codex_marker(&home, &marker)
+        })?;
         let path = home.path.clone();
         let (id, unbound) = match home.read(GENERATION, true, 32)? {
             Some(bytes) => {
@@ -140,6 +136,77 @@ impl Store {
         })
     }
 
+    fn verified_codex_marker(&self, name: &str, home: &Directory) -> Result<Option<HomeMarker>> {
+        let Some(bytes) = home.read(MARKER, true, LIMIT)? else {
+            return Ok(None);
+        };
+        let Ok(marker) = serde_json::from_slice::<HomeMarker>(&bytes) else {
+            return Ok(None);
+        };
+        if marker.schema_version == 1
+            && marker.root_id == self.root_id
+            && marker.name == name
+            && home.matches_marker(&marker.directory_identity)?
+        {
+            Ok(Some(marker))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn upgraded_codex_marker(
+        &self,
+        home: &Directory,
+        marker: &HomeMarker,
+    ) -> Result<Option<HomeMarker>> {
+        Ok(self
+            .upgraded_identity(home, &marker.directory_identity)?
+            .map(|directory_identity| HomeMarker {
+                directory_identity,
+                ..marker.clone()
+            }))
+    }
+
+    pub(super) fn upgrade_codex_markers(&self) -> Result<()> {
+        let Some(parent) = self.reserved_dir(Reserved::Codex, false)? else {
+            return Ok(());
+        };
+        for name in home_names(&parent)? {
+            let Some(entry) = parent.entry(&name)?.filter(|entry| entry.is_dir) else {
+                continue;
+            };
+            let candidate = parent.child(&name, false)?;
+            if candidate.identity()? != entry.identity {
+                return Err(err(
+                    "ownership",
+                    format!("Codex home {name} changed during marker upgrade"),
+                ));
+            }
+            if candidate.entry(MARKER)?.is_none() {
+                continue;
+            }
+            let home = parent.child(&name, true)?;
+            if home.identity()? != entry.identity {
+                return Err(err(
+                    "ownership",
+                    format!("Codex home {name} changed during marker upgrade"),
+                ));
+            }
+            if let Some(marker) = self.verified_codex_marker(&name, &home)? {
+                if let Some(after) = self.upgraded_codex_marker(&home, &marker)? {
+                    replace_marker(self, &home, MARKER, &marker, &after)?;
+                } else if !matches!(marker.directory_identity, FileIdentity::MacosVolume { .. }) {
+                    return Err(err(
+                        "ownership",
+                        format!("No volume UUID for Codex home {name}"),
+                    ));
+                }
+                home.sync()?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn codex_home(&self, name: &str) -> Result<PathBuf> {
         Ok(self.codex_profile(name)?.path)
     }
@@ -149,11 +216,7 @@ impl Store {
             return Ok(vec![]);
         };
         let mut homes = Vec::new();
-        for name in parent.matching_entries(|entry| {
-            Ok(entry.is_some_and(|name| {
-                super::validate_name(name).is_ok() && name == name.to_ascii_lowercase()
-            }))
-        })? {
+        for name in home_names(&parent)? {
             match self.codex_profile(&name) {
                 Ok(home) => homes.push(home),
                 Err(e) => warnings.push(format!("Skipping Codex home {name}: {}", e.message)),
@@ -161,4 +224,12 @@ impl Store {
         }
         Ok(homes)
     }
+}
+
+fn home_names(parent: &Directory) -> Result<Vec<String>> {
+    parent.matching_entries(|entry| {
+        Ok(entry.is_some_and(|name| {
+            super::validate_name(name).is_ok() && name == name.to_ascii_lowercase()
+        }))
+    })
 }

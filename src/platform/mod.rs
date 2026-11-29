@@ -15,6 +15,7 @@ pub use unix::*;
 #[serde(tag = "platform", rename_all = "snake_case", deny_unknown_fields)]
 pub enum FileIdentity {
     Unix { device: String, inode: String },
+    MacosVolume { uuid: String, inode: String },
 }
 
 #[derive(Debug)]

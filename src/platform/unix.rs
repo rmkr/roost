@@ -434,6 +434,72 @@ impl Directory {
         file_identity(&self.file)
     }
 
+    /// Stable identity for persisted ownership markers. Keep mount-local
+    /// identities for descriptor comparisons and operation journals.
+    pub(crate) fn persistent_identity(&self) -> Result<FileIdentity> {
+        let identity = self.identity()?;
+        #[cfg(target_os = "macos")]
+        if let FileIdentity::Unix { inode, .. } = &identity
+            && let Some(uuid) = self.volume_uuid()?
+        {
+            return Ok(FileIdentity::MacosVolume {
+                uuid,
+                inode: inode.clone(),
+            });
+        }
+        Ok(identity)
+    }
+
+    pub(crate) fn matches_marker(&self, recorded: &FileIdentity) -> Result<bool> {
+        let current = match recorded {
+            FileIdentity::Unix { .. } => self.identity()?,
+            FileIdentity::MacosVolume { .. } => self.persistent_identity()?,
+        };
+        Ok(current == *recorded)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn volume_uuid(&self) -> Result<Option<String>> {
+        let mut attributes = libc::attrlist {
+            bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: 0,
+            volattr: libc::ATTR_VOL_INFO | libc::ATTR_VOL_UUID,
+            dirattr: 0,
+            fileattr: 0,
+            forkattr: 0,
+        };
+        // The response is a four-byte length followed by the 16-byte UUID.
+        let mut bytes = [0u32; 5];
+        // SAFETY: Both buffers are initialized, aligned, and live for the call.
+        // The kernel receives the exact writable size of the response buffer.
+        let status = unsafe {
+            libc::fgetattrlist(
+                self.file.as_raw_fd(),
+                (&mut attributes as *mut libc::attrlist).cast(),
+                bytes.as_mut_ptr().cast(),
+                size_of_val(&bytes),
+                0,
+            )
+        };
+        if status != 0 {
+            let error = std::io::Error::last_os_error();
+            return match error.raw_os_error() {
+                Some(libc::ENOTSUP | libc::EINVAL) => Ok(None),
+                _ => Err(Error::io("inspect volume UUID", &self.path, error)),
+            };
+        }
+        if bytes[0] != 20 || bytes[1..] == [0; 4] {
+            return Ok(None);
+        }
+        let uuid = bytes[1..]
+            .iter()
+            .flat_map(|word| word.to_ne_bytes())
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Ok(Some(uuid))
+    }
+
     /// Tightens a group- or world-writable directory that the caller owns to 0700
     /// through this already-open handle (fchmod, never a path). Only for directories
     /// inside Roost-owned profiles, such as `skills/` that Claude created under umask
@@ -620,30 +686,59 @@ impl Directory {
                 "New file mode must permit private owner read/write",
             ));
         }
+        let file = self.open_new_file(name, mode)?;
         let path = self.path.join(name);
-        let file = fs::openat(
-            &self.file,
-            name,
-            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode(mode as _),
-        )
-        .map(File::from)
-        .map_err(|e| native_error("create private file", &path, e))?;
         check_file(&file, &path, true, false, true)?;
-        if mode & 0o100 != 0
-            && file
-                .metadata()
-                .map_err(|e| Error::io("inspect launcher mode", &path, e))?
-                .mode()
-                & 0o100
-                == 0
-        {
+        if mode & 0o100 != 0 && file_mode(&file)? & 0o100 == 0 {
             return Err(Error::new(
                 "ownership",
                 "Launcher owner execute permission was masked",
             ));
         }
         Ok(file)
+    }
+
+    fn open_new_file(&self, name: &str, mode: u32) -> Result<File> {
+        fs::openat(
+            &self.file,
+            name,
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(mode as _),
+        )
+        .map(File::from)
+        .map_err(|e| native_error("create private file", &self.path.join(name), e))
+    }
+
+    /// Stage disposable metadata. On failure, remove only the inode we created
+    /// and only while the caller's directory and lock checks still pass.
+    pub(crate) fn stage_private_file(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        check_directory: impl FnOnce() -> Result<()>,
+    ) -> Result<FileIdentity> {
+        valid_name(name)?;
+        let path = self.path.join(name);
+        let mut file = self.open_new_file(name, 0o600)?;
+        let identity = file_identity(&file)?;
+        let written = (|| {
+            check_file(&file, &path, true, false, true)?;
+            file.write_all(bytes)
+                .map_err(|error| Error::io("write private file", &path, error))?;
+            file.sync_all()
+                .map_err(|error| Error::io("flush private file", &path, error))
+        })();
+        if let Err(error) = written {
+            if check_directory().is_ok()
+                && self.entry(name).is_ok_and(|entry| {
+                    entry.is_some_and(|e| e.identity == identity && e.is_file && e.nlink == 1)
+                })
+            {
+                let _ = self.remove(name, false);
+            }
+            return Err(error);
+        }
+        Ok(identity)
     }
 
     /// Never checks cancellation: a journal write must finish once its staged

@@ -296,6 +296,8 @@ Press Tab to complete Roost commands and flags. After `roost run` or `roost swit
 
 ## Storage and existing profiles
 
+On macOS, a writable command such as `roost run codex:NAME mcp list` upgrades verified storage, Codex home, and plugin-store markers to use volume UUIDs. Run it once after upgrading Roost, while the current markers still match. Read-only commands such as `roost list` leave markers as they are. If a legacy marker already fails ownership validation, preserve it for recovery. Older Roost builds cannot read upgraded markers.
+
 Storage defaults to `~/.roost`; `ROOST_DIR` selects the entire manager root. It does not change your home, default-copy source or Cargo root. Names are ASCII, case-insensitive for manager lookup, and keep their stored spelling.
 
 ```sh
