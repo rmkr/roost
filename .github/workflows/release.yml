@@ -28,7 +28,12 @@ jobs:
         shell: bash
         run: |
           version=$(cargo metadata --locked --no-deps --format-version 1 \
-            | jq -er '.packages[] | select(.name == "roost-claude") | .version')
+            | jq -er '
+                .workspace_root as $root
+                | .packages[]
+                | select(.manifest_path == ($root + "/Cargo.toml"))
+                | .version
+              ')
           tag="v$version"
           commit=$(git rev-parse HEAD)
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then

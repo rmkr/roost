@@ -196,8 +196,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "roost-claude"
-version = "0.3.3"
+name = "roost"
+version = "0.3.4"
 dependencies = [
  "clap",
  "clap_complete",
