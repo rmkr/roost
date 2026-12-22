@@ -453,7 +453,7 @@ fn invalid_state() -> Error {
     )
 }
 
-pub(super) fn current_project_key() -> Option<PathBuf> {
+pub(crate) fn current_project_key() -> Option<PathBuf> {
     let project = crate::select::project();
     if !project.warnings.is_empty() {
         return None;

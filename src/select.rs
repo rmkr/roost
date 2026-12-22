@@ -275,8 +275,9 @@ pub(crate) fn start(
 ) -> Result<Outcome> {
     let mut env = launch::profile_env(&store, registration, allow_auth_env)?;
     let program = launch::resolve_program("claude")?;
-    let extra = crate::managed::claude_for_launch(&store, registration);
-    let plugins = crate::plugins::claim_with(&store, registration, &env, extra);
+    let key = crate::managed::current_project_key();
+    let extra = crate::managed::claude_for_launch(&store, registration, key.as_deref());
+    let plugins = crate::plugins::claim(&store, registration, &env, extra);
     if registration.kind != Kind::DefaultAlias {
         record_use(&store, &registration.registration_id, &registration.name);
     }

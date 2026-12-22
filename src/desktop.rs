@@ -347,7 +347,8 @@ fn start(mut store: Store, registration: Registration, foreground: bool) -> Resu
             }
             Some(folder)
         };
-        let plugins = crate::plugins::claim(&store, &registration, &env);
+        let extra = crate::managed::claude_for_launch(&store, &registration, None);
+        let plugins = crate::plugins::claim(&store, &registration, &env, extra);
         if let Err(error) = store.update_state(|state| {
             record_launch(state, id);
             Ok(())

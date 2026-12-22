@@ -130,6 +130,21 @@ impl Fixture {
     fn store(&self) -> PathBuf {
         self.root.join("plugin-store")
     }
+    /// The plugin directories a Desktop launch of `profile` from `directory` receives.
+    fn desktop_injected(&self, profile: &str, directory: &std::path::Path) -> Option<String> {
+        let output = self
+            .command()
+            .current_dir(directory)
+            .args(["desktop", "--foreground", profile])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let log = fs::read_to_string(self.path.join("desktop.jsonl")).unwrap();
+        let record: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        record["env"]["CLAUDE_CODE_PLUGIN_DIRS"]
+            .as_str()
+            .map(str::to_owned)
+    }
     /// Every fake Claude call so far, oldest first.
     fn calls(&self) -> Vec<Value> {
         fs::read_to_string(self.path.join("claude.jsonl"))
@@ -1045,6 +1060,8 @@ fn managed_claude_plugin_matches_repository_and_profile_and_blocks_legacy_remova
             assert!(injected.is_none(), "{profile}: {directory:?}");
         }
     }
+    // One Desktop opens many repositories, so it never gets a selected-repo rule.
+    assert_eq!(f.desktop_injected("Work", &included), None);
     f.ok(&["plugin", "remove", "fmt@tools"]);
     f.ok(&["plugin", "remove", "core@tools"]);
     assert!(f.cache("fmt@tools", "v1").exists());
@@ -1074,4 +1091,9 @@ fn standing_claude_rule_is_prepared_before_the_first_profile() {
     f.ok(&["add", "Work"]);
     let paths = f.injected("Work").expect("managed plugin in first launch");
     assert!(paths.contains(s(&f.cache("lint@tools", "v1"))));
+    // Desktop gets the same all-repositories rule.
+    assert_eq!(
+        f.desktop_injected("Work", &f.path).as_deref(),
+        Some(s(&f.cache("lint@tools", "v1")))
+    );
 }

@@ -32,6 +32,6 @@ Rules carried into the plugin-store work: inject the dependency closure, refuse 
 
 ## Managed repository and profile rules
 
-`roost plugin install` can add repository and profile filters to native Claude plugin injection. Roost matches these rules on CLI launch, adds the results to the subscribed set plugins, and injects them from the same Claude store. Claude Desktop receives its profile's shared sets.
+`roost plugin install` can add repository and profile filters to native Claude plugin injection. Roost matches these rules on CLI launch, adds the results to the subscribed set plugins, and injects them from the same Claude store. Claude Desktop receives its profile's shared sets and, since 2026-12-22, the all-repositories rules; rules for selected repositories stay CLI-only because one Desktop process serves many repositories.
 
 Codex installs native plugins into marker-verified Roost Codex homes. These installs apply across repos in the selected homes, including T3 sessions configured to use them. Portable skills give Claude and Codex a supported path for selected checkouts. [Managed install plan](../plans/repository-plugin-installation.md)
