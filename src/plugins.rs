@@ -1138,12 +1138,9 @@ pub struct LaunchPlugins {
 
 /// Under the held root lock: what this launch needs from the plugin store. A
 /// default alias (not isolated) gets nothing. A due auto-update writes its new
-/// timestamp here, first, so concurrent launches skip it.
-pub fn claim(store: &Store, registration: &Registration, env: &ProfileEnv) -> LaunchPlugins {
-    claim_with(store, registration, env, vec![])
-}
-
-pub(crate) fn claim_with(
+/// timestamp here, first, so concurrent launches skip it. `extra` is the managed
+/// plugin IDs to add to the subscribed ones.
+pub(crate) fn claim(
     store: &Store,
     registration: &Registration,
     env: &ProfileEnv,

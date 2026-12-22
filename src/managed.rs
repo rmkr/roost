@@ -64,7 +64,13 @@ pub(crate) fn claude_references(store: &Store) -> Result<BTreeSet<String>> {
         .collect())
 }
 
-pub(crate) fn claude_for_launch(store: &Store, registration: &Registration) -> Vec<String> {
+/// Managed Claude plugins for one launch in the project `key`. `None` (Desktop, which
+/// opens many projects) matches only the rules that cover all repositories.
+pub(crate) fn claude_for_launch(
+    store: &Store,
+    registration: &Registration,
+    key: Option<&Path>,
+) -> Vec<String> {
     if registration.kind == Kind::DefaultAlias {
         return vec![];
     }
@@ -78,14 +84,13 @@ pub(crate) fn claude_for_launch(store: &Store, registration: &Registration) -> V
             return vec![];
         }
     };
-    let key = model::current_project_key();
     db.rules
         .into_iter()
         .filter(|rule| {
             !rule.removing
                 && !rule.portable()
                 && rule.allows_profile(Agent::Claude, &registration.registration_id)
-                && rule.matching_repo(key.as_deref())
+                && rule.matching_repo(key)
         })
         .flat_map(|rule| rule.targets)
         .filter_map(|entry| match (entry.target, entry.status.installed) {
@@ -798,4 +803,5 @@ fn output(
     })
 }
 
+pub(crate) use model::current_project_key;
 pub(crate) use work::{background_check, on_launch};

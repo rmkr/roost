@@ -201,7 +201,7 @@ roost plugin install mattpocock/skills --skills --skill grill-me \
 
 Repeat `--repo`, `--profile`, `--agent`, or `--skill` to select multiple targets where supported. Use `--dry-run` to preview a rule. In scripts, pass explicit scope flags and `--yes` to apply. Managed commands support `--json`.
 
-Claude receives native plugins from the shared store when the repo and profile match a Roost CLI launch. Codex installs native plugins into the selected Roost Codex homes, where they are available across repositories, including from T3. Pass `--all-repos` or pick **All repositories** for native Codex plugins. To target a repo subset for Codex, use portable skills. Portable skills require Bun and write to the selected checkouts' skill directories and `skills-lock.json`.
+Claude receives native plugins from the shared store when the repo and profile match a Roost CLI launch. `roost desktop` loads only the all-repositories rules, because one Desktop window can open many repositories. Claude Desktop opened from its own icon does not go through Roost and gets no shared plugins. Codex installs native plugins into the selected Roost Codex homes, where they are available across repositories, including from T3. Pass `--all-repos` or pick **All repositories** for native Codex plugins. To target a repo subset for Codex, use portable skills. Portable skills require Bun and write to the selected checkouts' skill directories and `skills-lock.json`.
 
 | Command | Purpose |
 | --- | --- |
