@@ -748,6 +748,7 @@ fn check_rule(session: &Session, rule: &mut Rule, offset: usize) -> Result<bool>
         let entry = &rule.targets[index];
         let before = entry.status.clone();
         let mut observed = None;
+        let mut legacy_receipt = false;
         let mut local_conflict = None;
         let result = match (&entry.target, &entry.status.installed) {
             (Target::Claude, Some(Artifact::Native { id, revision, .. })) => (|| {
@@ -771,7 +772,13 @@ fn check_rule(session: &Session, rule: &mut Rule, offset: usize) -> Result<bool>
             (Target::Codex { profile }, Some(Artifact::Native { id, revision, .. })) => {
                 codex_home(session, profile).and_then(|home| {
                     observed = native::codex_current(&home, &profile.generation, id)?;
-                    verify_native_drift(revision, &observed)?;
+                    if let Err(drift) = verify_native_drift(revision, &observed) {
+                        if !native::codex_legacy_matches(&home, &profile.generation, id, revision)?
+                        {
+                            return Err(drift);
+                        }
+                        legacy_receipt = true;
+                    }
                     let candidate = native::codex_check(
                         &home,
                         &profile.generation,
@@ -789,10 +796,10 @@ fn check_rule(session: &Session, rule: &mut Rule, offset: usize) -> Result<bool>
                     Ok(candidate.or_else(|| {
                         observed
                             .as_ref()
-                            .filter(|revision| {
-                                rule.codex_revision
-                                    .as_ref()
-                                    .is_some_and(|pin| pin != *revision)
+                            .filter(|current| {
+                                rule.codex_revision.as_ref().is_some_and(|pin| {
+                                    pin != *current && !(legacy_receipt && pin == revision)
+                                })
                             })
                             .cloned()
                     }))
@@ -832,6 +839,17 @@ fn check_rule(session: &Session, rule: &mut Rule, offset: usize) -> Result<bool>
             _ => continue,
         };
         let status = &mut rule.targets[index].status;
+        if legacy_receipt
+            && result.is_ok()
+            && let Some(Artifact::Native { revision, .. }) = &mut status.installed
+            && let Some(current) = &observed
+        {
+            if rule.codex_revision.as_ref() == Some(revision) {
+                rule.codex_revision = Some(current.clone());
+            }
+            revision.clone_from(current);
+            status.failure = None;
+        }
         status.observed_revision = observed;
         failed |= local_conflict.is_some();
         status.local_conflict = local_conflict;
@@ -866,21 +884,19 @@ fn save_checked_status(
     };
     let checked = &rule.targets[index];
     session.edit(|db| {
-        if let Some(entry) = db
-            .rules
+        if let Some(saved) = db.rules.iter_mut().find(|saved| {
+            saved.id == rule.id && !saved.removing && saved.skill_revision == rule.skill_revision
+        }) && let Some(entry) = saved
+            .targets
             .iter_mut()
-            .find(|saved| {
-                saved.id == rule.id
-                    && !saved.removing
-                    && saved.skill_revision == rule.skill_revision
-            })
-            .and_then(|saved| {
-                saved
-                    .targets
-                    .iter_mut()
-                    .find(|entry| entry.target == checked.target && &entry.status == before)
-            })
+            .find(|entry| entry.target == checked.target && &entry.status == before)
         {
+            if before.installed != checked.status.installed
+                && saved.codex_revision.as_deref()
+                    == before.installed.as_ref().map(Artifact::revision)
+            {
+                saved.codex_revision.clone_from(&rule.codex_revision);
+            }
             entry.status.clone_from(&checked.status);
         }
         Ok(())

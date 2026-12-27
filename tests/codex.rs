@@ -586,3 +586,49 @@ fn portable_install_rechecks_an_overlapping_native_receipt_without_provenance() 
         assert!(!f.path.join(".agents/skills/demo").exists());
     }
 }
+
+#[test]
+fn codex_marketplace_receipt_does_not_create_an_update_or_hide_edits() {
+    let f = Fixture::with_fakes("codex-receipt", &[("codex", PLUGIN_CODEX)]);
+    let marketplace = f.path.join("marketplace");
+    fs::create_dir(&marketplace).unwrap();
+    let f = f.with_var("FAKE_MARKET_ROOT", &marketplace);
+    f.ok(&["codex", "add", "work"]);
+    f.ok(&[
+        "plugin",
+        "install",
+        "codex:demo@tools",
+        "--all-repos",
+        "--all-profiles",
+        "--yes",
+    ]);
+    let cache = f.root.join("codex/work/plugins/cache/tools/demo/1.0");
+    let receipt = cache.join(".codex-marketplace-install.json");
+    fs::write(&receipt, r#"{"source_type":"git","source":"https://github.com/example/tools.git","ref_name":null,"sparse_paths":[],"revision":"0123456789012345678901234567890123456789"}"#).unwrap();
+    let checked = f.json(&["plugin", "check", "--json"]);
+    let status = &checked["data"]["rules"][0]["targets"][0]["status"];
+    assert!(status["candidate"].is_null());
+    assert_eq!(status["observed_revision"], status["installed"]["revision"]);
+    assert!(receipt.exists());
+
+    // Roost 0.3.5 included the receipt bytes in both the target and the shared pin.
+    let path = f.root.join("managed-plugins.json");
+    let mut db: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let legacy = "1.0+roost1.99c2c692536f5a81";
+    let rule = &mut db["rules"][0];
+    rule["codex_revision"] = legacy.into();
+    rule["targets"][0]["status"]["installed"]["revision"] = legacy.into();
+    fs::write(&path, serde_json::to_vec(&db).unwrap()).unwrap();
+    let migrated = f.json(&["plugin", "check", "--json"]);
+    let rule = &migrated["data"]["rules"][0];
+    assert_eq!(rule["codex_revision"], status["installed"]["revision"]);
+    assert_eq!(
+        rule["targets"][0]["status"]["installed"],
+        status["installed"]
+    );
+    assert!(rule["targets"][0]["status"]["candidate"].is_null());
+    fs::write(cache.join("plugin.json"), "edited").unwrap();
+    let failed = f.run(&["plugin", "check", "--json"]);
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stdout).contains("content changed"));
+}
