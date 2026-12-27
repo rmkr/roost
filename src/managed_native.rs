@@ -306,10 +306,62 @@ pub(crate) fn valid_version(version: &str) -> bool {
 /// Stable fingerprint of the provider version and installed content. Frame all
 /// names and payloads unambiguously, and inspect links without following them.
 pub(crate) fn revision(version: &str, directory: &Directory) -> Result<String> {
-    package_revision(version, directory, false)
+    package_revision(version, directory, Package::Unfiltered)
 }
 
-fn package_revision(version: &str, directory: &Directory, relocatable: bool) -> Result<String> {
+#[derive(Clone, Copy)]
+enum Package {
+    Unfiltered,
+    Codex,
+    StagedCodex,
+}
+
+const CODEX_RECEIPT: &str = ".codex-marketplace-install.json";
+
+// A marketplace rooted at "./" can copy Codex's own Git receipt into the plugin.
+// Keep unrelated files, links and nested receipts in the content comparison.
+fn codex_receipt(directory: &Directory) -> Result<bool> {
+    if !directory
+        .entry(CODEX_RECEIPT)?
+        .is_some_and(|entry| entry.is_file)
+    {
+        return Ok(false);
+    }
+    let file = directory.open_file(CODEX_RECEIPT, false, false)?;
+    if platform::file_mode(&file)? & 0o111 != 0 {
+        return Ok(false);
+    }
+    let mut bytes = Vec::new();
+    const MAX_RECEIPT: u64 = 64 * 1024;
+    file.take(MAX_RECEIPT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| Error::io("read Codex marketplace receipt", &directory.path, e))?;
+    if bytes.len() as u64 > MAX_RECEIPT {
+        return Ok(false);
+    }
+    let Ok(Value::Object(row)) = serde_json::from_slice(&bytes) else {
+        return Ok(false);
+    };
+    Ok(row.len() == 5
+        && row.get("source_type").and_then(Value::as_str) == Some("git")
+        && row
+            .get("source")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+        && matches!(row.get("ref_name"), Some(Value::Null | Value::String(_)))
+        && row
+            .get("sparse_paths")
+            .and_then(Value::as_array)
+            .is_some_and(|paths| paths.iter().all(Value::is_string))
+        && row
+            .get("revision")
+            .and_then(Value::as_str)
+            .is_some_and(|rev| {
+                matches!(rev.len(), 40 | 64) && rev.bytes().all(|b| b.is_ascii_hexdigit())
+            }))
+}
+
+fn package_revision(version: &str, directory: &Directory, package: Package) -> Result<String> {
     if !valid_version(version) {
         return Err(Error::new(
             "native_plugin",
@@ -318,7 +370,7 @@ fn package_revision(version: &str, directory: &Directory, relocatable: bool) -> 
     }
     let mut hash = 0xcbf29ce484222325_u64;
     let mut left = CONTENT_LIMIT;
-    hash_tree(directory, &mut hash, &mut left, 0, relocatable)?;
+    hash_tree(directory, &mut hash, &mut left, 0, package)?;
     Ok(format!("{version}+roost1.{hash:016x}"))
 }
 
@@ -343,7 +395,7 @@ fn hash_tree(
     hash: &mut u64,
     left: &mut u64,
     depth: usize,
-    relocatable: bool,
+    package: Package,
 ) -> Result<()> {
     let invalid = || {
         Error::new(
@@ -360,6 +412,9 @@ fn hash_tree(
         // and reflogs. These differ between independent copies of one plugin.
         names.retain(|name| name != ".git");
     }
+    if depth == 0 && !matches!(package, Package::Unfiltered) && codex_receipt(directory)? {
+        names.retain(|name| name != CODEX_RECEIPT);
+    }
     names.sort_unstable();
     hash_bytes(hash, &(names.len() as u64).to_le_bytes());
     for name in names {
@@ -372,10 +427,10 @@ fn hash_tree(
                 hash,
                 left,
                 depth + 1,
-                relocatable,
+                package,
             )?;
         } else if entry.is_link {
-            if relocatable {
+            if matches!(package, Package::StagedCodex) {
                 return Err(Error::new(
                     "unsupported",
                     "Codex cannot safely restage a selected plugin with symbolic links",
@@ -646,7 +701,12 @@ impl Codex {
             .as_str()
             .filter(|v| valid_version(v))
             .ok_or_else(verifiable)?;
-        revision(version, &self.cache(plugin, market, version)?).map(Some)
+        package_revision(
+            version,
+            &self.cache(plugin, market, version)?,
+            Package::Codex,
+        )
+        .map(Some)
     }
 
     fn cache(&self, plugin: &str, market: &str, version: &str) -> Result<Directory> {
@@ -806,7 +866,7 @@ impl SelectedCodexPackage {
             fs::remove_dir_all(package.path.join(".git"))
                 .map_err(|e| Error::io("remove staged Git metadata", &package.path, e))?;
         }
-        let actual = package_revision(version, &package, true)?;
+        let actual = package_revision(version, &package, Package::StagedCodex)?;
         require_candidate(expected, &actual, false)?;
         let source = staged
             .path
@@ -949,6 +1009,22 @@ pub(crate) fn codex_provenance(home: &Path, generation: &str, id: &str) -> Resul
 pub(crate) fn codex_current(home: &Path, generation: &str, id: &str) -> Result<Option<String>> {
     split_id(id)?;
     Codex::open(home, generation)?.current(id)
+}
+
+// Accept a pre-normalization record only when this exact cache reproduces it.
+pub(crate) fn codex_legacy_matches(
+    home: &Path,
+    generation: &str,
+    id: &str,
+    recorded: &str,
+) -> Result<bool> {
+    let Some(version) = reported_version(recorded).filter(|v| valid_version(v)) else {
+        return Ok(false);
+    };
+    let (plugin, market) = split_id(id)?;
+    let codex = Codex::open(home, generation)?;
+    let cache = codex.cache(plugin, market, version)?;
+    Ok(codex_receipt(&cache)? && revision(version, &cache)? == recorded)
 }
 
 pub(crate) fn codex_check(
@@ -1150,6 +1226,24 @@ mod tests {
     }
 
     #[test]
+    fn only_codex_root_receipts_are_metadata() {
+        let tmp = scratch().unwrap();
+        let dir = Directory::open(&tmp.0, false).unwrap();
+        let nested = dir.create_dir("nested").unwrap();
+        let fingerprint = |kind| package_revision("1.0", &dir, kind).unwrap();
+        let clean = fingerprint(Package::Codex);
+        let receipt = br#"{"source_type":"git","source":"https://github.com/example/tools.git","ref_name":null,"sparse_paths":[],"revision":"0123456789012345678901234567890123456789"}"#;
+        dir.write_new(CODEX_RECEIPT, receipt, 0o600).unwrap();
+        assert_eq!(fingerprint(Package::StagedCodex), clean);
+        assert_ne!(revision("1.0", &dir).unwrap(), clean);
+        nested.write_new(CODEX_RECEIPT, receipt, 0o600).unwrap();
+        assert_ne!(fingerprint(Package::Codex), clean);
+        fs::remove_file(nested.path.join(CODEX_RECEIPT)).unwrap();
+        fs::write(dir.path.join(CODEX_RECEIPT), b"{}").unwrap();
+        assert_ne!(fingerprint(Package::Codex), clean);
+    }
+
+    #[test]
     fn revisions_match_equal_caches_and_detect_content_drift() {
         let first = scratch().unwrap();
         let second = scratch().unwrap();
@@ -1168,7 +1262,7 @@ mod tests {
         let edited = revision("1.0.0", &second).unwrap();
         assert_ne!(original, edited);
         assert!(require_revision(Some(&edited), &original).is_err());
-        assert!(package_revision("1.0.0", &first, true).is_err());
+        assert!(package_revision("1.0.0", &first, Package::StagedCodex).is_err());
     }
 
     #[test]
