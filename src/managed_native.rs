@@ -1082,13 +1082,14 @@ pub(crate) fn codex_update(
         require_candidate(expected, &codex_candidate(catalog, id)?, false)?;
         require_revision(codex.current(id)?.as_deref(), expected_revision)?;
     }
+    let installed_revision = |revision: &str| NativeInstall {
+        id: id.to_owned(),
+        revision: revision.to_owned(),
+        owned: false,
+        provenance: catalog.map(|source| source.arg().to_owned()),
+    };
     if expected_candidate == Some(expected_revision) {
-        return Ok(NativeInstall {
-            id: id.to_owned(),
-            revision: expected_revision.to_owned(),
-            owned: false,
-            provenance: catalog.map(|source| source.arg().to_owned()),
-        });
+        return Ok(installed_revision(expected_revision));
     }
     if catalog.is_some_and(CatalogSource::is_git) {
         let (_, market) = split_id(id)?;
@@ -1107,7 +1108,14 @@ pub(crate) fn codex_update(
                 "Codex did not upgrade the selected Git marketplace",
             ));
         }
-        require_revision(codex.current(id)?.as_deref(), expected_revision)?;
+        // Codex can install the checked package during the marketplace upgrade.
+        let refreshed = codex.current(id)?;
+        if let Some(expected) = expected_candidate
+            && refreshed.as_deref() == Some(expected)
+        {
+            return Ok(installed_revision(expected));
+        }
+        require_revision(refreshed.as_deref(), expected_revision)?;
     }
     // Ownership is decided on initial installation. Updating can also be
     // authorized for an artifact that Roost did not originally install.

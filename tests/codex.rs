@@ -223,10 +223,16 @@ elif args[1:3]==['marketplace','list']:
     print(json.dumps({'marketplaces':[{
         'name':'tools',
         'marketplaceRoot':market_root,
-        'marketplaceSource':{'sourceType':'local','source':market_root},
+        'marketplaceSource':({'sourceType':'git','source':'example/tools'}
+            if os.environ.get('FAKE_GIT_UPGRADE') else {'sourceType':'local','source':market_root}),
     }]}))
 elif args[1:3]==['marketplace','add']:
     print(json.dumps({'name':'tools'}))
+elif args[1:3]==['marketplace','upgrade']:
+    current.rename(cache)
+    if os.environ['FAKE_GIT_UPGRADE']=='modified':
+        (cache/'plugin.json').write_text('modified')
+    print(json.dumps({'selectedMarketplaces':['tools'],'errors':[]}))
 elif args[1]=='add':
     assert args[2]==pid
     cache.mkdir(parents=True)
@@ -354,6 +360,55 @@ fn managed_catalog_skips_absent_provider_targets_and_keeps_successful_installs()
             .count(),
         1
     );
+}
+
+#[test]
+fn codex_marketplace_upgrade_records_only_the_checked_package() {
+    for mode in ["exact", "modified"] {
+        let f = Fixture::with_fakes("codex-upgrade", &[("codex", PLUGIN_CODEX)]);
+        let marketplace = f.path.join("marketplace");
+        fs::create_dir(&marketplace).unwrap();
+        let f = f
+            .with_var("FAKE_MARKET_ROOT", &marketplace)
+            .with_var("FAKE_GIT_UPGRADE", mode);
+        f.ok(&["codex", "add", "work"]);
+        f.ok(&[
+            "plugin",
+            "install",
+            "codex:demo@tools",
+            "--all-repos",
+            "--all-profiles",
+            "--yes",
+        ]);
+        fs::write(marketplace.join("version"), "2.0").unwrap();
+        let checked = f.json(&["plugin", "check", "--json"]);
+        let before = &checked["data"]["rules"][0]["targets"][0]["status"];
+        let result = f.run(&["plugin", "update", "--managed", "--yes"]);
+        let listed = f.json(&["plugin", "list", "--managed", "--json"]);
+        let rule = &listed["data"]["rules"][0];
+        let after = &rule["targets"][0]["status"];
+        assert!(
+            f.root
+                .join("codex/work/plugins/cache/tools/demo/2.0")
+                .is_dir()
+        );
+        if mode == "exact" {
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+            assert_eq!(after["installed"]["revision"], before["candidate"]);
+            assert_eq!(rule["codex_revision"], before["candidate"]);
+            assert!(after["failure"].is_null() && after["candidate"].is_null());
+        } else {
+            assert!(!result.status.success());
+            assert_eq!(after["installed"], before["installed"]);
+            assert!(after["failure"].as_str().unwrap().contains("changed"));
+        }
+        let calls = fs::read_to_string(f.root.join("codex/work/calls")).unwrap();
+        assert_eq!(calls.matches("plugin add ").count(), 1);
+    }
 }
 
 #[test]
